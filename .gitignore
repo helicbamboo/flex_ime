@@ -1,0 +1,27 @@
+# Build output and deployed runtime data
+/build/
+/dist/
+/release/
+
+# Personal runtime state if it is ever written outside build/
+/data/user-state.json
+/data/user-phrases.json
+/data/input-route-stats.json
+
+# Local debug artifacts
+/candidate-position-check.png
+*.log
+*.tmp
+
+# Python caches and vendored command wrappers
+__pycache__/
+*.py[cod]
+/tools/python_vendor/bin/
+
+# IDE and operating-system files
+/.vscode/
+/.idea/
+*.user
+*.suo
+Thumbs.db
+desktop.ini

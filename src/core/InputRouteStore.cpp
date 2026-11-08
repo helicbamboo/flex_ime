@@ -1,5 +1,7 @@
 #include "core/InputRouteStore.h"
 
+#include "core/Models.h"
+
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -15,6 +17,7 @@ namespace private_ime {
 namespace {
 
 const QChar kRouteSeparator(0x1f);
+constexpr int kRouteStoreVersion = 3;
 
 }  // namespace
 
@@ -43,8 +46,12 @@ bool InputRouteStore::load(const QString& path) {
         return false;
     }
 
+    const auto root = document.object();
+    selectionSequence_ = std::max<qint64>(
+        0, static_cast<qint64>(
+               root.value(QStringLiteral("selectionSequence")).toDouble()));
     const auto routeArray =
-        document.object().value(QStringLiteral("routes")).toArray();
+        root.value(QStringLiteral("routes")).toArray();
     QHash<QString, InputRouteStats> loaded;
     QSet<QString> seenKeys;
     for (const auto& value : routeArray) {
@@ -62,8 +69,17 @@ bool InputRouteStore::load(const QString& path) {
             object.value(QStringLiteral("raw")).toString());
         stats.selectionCount = std::max(
             0, object.value(QStringLiteral("selections")).toInt());
+        stats.selectionCountOffset = std::clamp(
+            object.value(QStringLiteral("selectionOffset")).toInt(),
+            -kSelectionCountOffsetLimit, kSelectionCountOffsetLimit);
         stats.lastSelectedMs = static_cast<qint64>(
             object.value(QStringLiteral("lastSelected")).toDouble());
+        stats.recentUsage =
+            std::max(0.0,
+                     object.value(QStringLiteral("recentUsage")).toDouble());
+        stats.recentSequence = std::max<qint64>(
+            0, static_cast<qint64>(
+                   object.value(QStringLiteral("recentSequence")).toDouble()));
         if (stats.text.isEmpty() || stats.pinyin.isEmpty() ||
             stats.rawInput.isEmpty()) {
             continue;
@@ -88,7 +104,9 @@ bool InputRouteStore::save() const {
 
     QJsonArray routeArray;
     for (const auto& stats : routes_) {
-        if (stats.selectionCount == 0 && stats.lastSelectedMs == 0) {
+        if (stats.selectionCount == 0 &&
+            stats.selectionCountOffset == 0 &&
+            stats.lastSelectedMs == 0) {
             continue;
         }
 
@@ -97,13 +115,20 @@ bool InputRouteStore::save() const {
         object.insert(QStringLiteral("pinyin"), stats.pinyin);
         object.insert(QStringLiteral("raw"), stats.rawInput);
         object.insert(QStringLiteral("selections"), stats.selectionCount);
+        object.insert(QStringLiteral("selectionOffset"),
+                      stats.selectionCountOffset);
         object.insert(QStringLiteral("lastSelected"),
                       static_cast<double>(stats.lastSelectedMs));
+        object.insert(QStringLiteral("recentUsage"), stats.recentUsage);
+        object.insert(QStringLiteral("recentSequence"),
+                      static_cast<double>(stats.recentSequence));
         routeArray.append(object);
     }
 
     QJsonObject root;
-    root.insert(QStringLiteral("version"), 1);
+    root.insert(QStringLiteral("version"), kRouteStoreVersion);
+    root.insert(QStringLiteral("selectionSequence"),
+                static_cast<double>(selectionSequence_));
     root.insert(QStringLiteral("routes"), routeArray);
 
     QSaveFile file(path_);
@@ -132,10 +157,23 @@ const InputRouteStats& InputRouteStore::statsForKey(
     return iterator.value();
 }
 
+const QHash<QString, InputRouteStats>& InputRouteStore::allStats() const {
+    return routes_;
+}
+
+qint64 InputRouteStore::selectionSequence() const {
+    return selectionSequence_;
+}
+
+qint64 InputRouteStore::advanceSelectionSequence() {
+    return ++selectionSequence_;
+}
+
 void InputRouteStore::recordSelection(const QString& text,
                                       const QString& pinyin,
                                       const QString& rawInput,
-                                      qint64 selectedAtMs) {
+                                      qint64 selectedAtMs,
+                                      qint64 selectionSequence) {
     const auto cleanText = text.trimmed();
     const auto cleanPinyin = canonicalPinyin(pinyin);
     const auto cleanRawInput = canonicalRawInput(rawInput);
@@ -151,6 +189,23 @@ void InputRouteStore::recordSelection(const QString& text,
     stats.rawInput = cleanRawInput;
     ++stats.selectionCount;
     stats.lastSelectedMs = selectedAtMs;
+    stats.recentUsage =
+        decayedRecentUsage(stats.recentUsage, stats.recentSequence,
+                           selectionSequence) +
+        1.0;
+    stats.recentSequence = selectionSequence;
+}
+
+bool InputRouteStore::setSelectionCountOffset(const QString& key,
+                                              int offset) {
+    const auto iterator = routes_.find(key);
+    if (iterator == routes_.end()) {
+        return false;
+    }
+    iterator->selectionCountOffset =
+        std::clamp(offset, -kSelectionCountOffsetLimit,
+                   kSelectionCountOffsetLimit);
+    return true;
 }
 
 QString InputRouteStore::keyFor(const QString& text,

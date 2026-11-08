@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <utility>
 
 namespace private_ime {
@@ -15,14 +16,21 @@ namespace {
 
 constexpr double kSelectionScorePerDoubling = 25.0;
 constexpr double kRouteScorePerDoubling = 50.0;
+constexpr double kGlobalRecentScorePerUsage = 80.0;
+constexpr double kRouteRecentScorePerUsage = 120.0;
 constexpr double kCutAtInputEndBonus = 110.0;
-constexpr double kTrailingInputPenaltyPerCharacter = 12.0;
+constexpr double kTrailingInputPenaltyPerCharacter = 30.0;
 constexpr double kConsumedCharacterBonus = 2.0;
 constexpr double kCompletedSyllableBonus = 24.0;
 constexpr double kCompleteCompositionBonus = 150.0;
 constexpr double kMissingLetterPenalty = 6.0;
 constexpr double kAdditionalSyllablePenalty = 8.0;
 constexpr double kPresentationBandPenalty = 20.0;
+constexpr double kPhraseCompletionFixedPenalty = 20.0;
+constexpr double kPhraseCompletionSyllablePenalty = 15.0;
+constexpr double kPhraseCompletionLetterPenalty = 2.0;
+constexpr double kContinuationScorePerDoubling = 25.0;
+constexpr double kContinuationRecentScorePerUsage = 120.0;
 
 int candidatePresentationBand(const RankedCandidate& candidate) {
     if (candidate.kind == CandidateKind::UserPhrase) {
@@ -39,7 +47,9 @@ int candidatePresentationBand(const RankedCandidate& candidate) {
 }
 
 double userRankingScore(int basePriority, int selectionCount,
-                        int routeSelectionCount) {
+                        int routeSelectionCount,
+                        double globalRecentUsage,
+                        double routeRecentUsage) {
     const auto boundedSelections = std::max(0, selectionCount);
     const auto boundedRouteSelections =
         std::max(0, routeSelectionCount);
@@ -47,36 +57,152 @@ double userRankingScore(int basePriority, int selectionCount,
            std::log2(1.0 + static_cast<double>(boundedSelections)) *
                kSelectionScorePerDoubling +
            std::log2(1.0 + static_cast<double>(boundedRouteSelections)) *
-               kRouteScorePerDoubling;
+               kRouteScorePerDoubling +
+           std::max(0.0, globalRecentUsage) *
+               kGlobalRecentScorePerUsage +
+           std::max(0.0, routeRecentUsage) *
+               kRouteRecentScorePerUsage;
 }
 
-double matchBias(const RankedCandidate& candidate, int inputLength) {
+struct MatchBiasDetails {
+    double cutAtInputEndBonus = 0.0;
+    int trailingInputLength = 0;
+    double trailingInputPenalty = 0.0;
+    double completeCompositionBonus = 0.0;
+    double consumedCharacterBonus = 0.0;
+    double completedSyllableBonus = 0.0;
+    double missingLetterPenalty = 0.0;
+    double additionalSyllablePenalty = 0.0;
+    int completionSyllableCount = 0;
+    int completionLetterCount = 0;
+    double completionFixedPenalty = 0.0;
+    double completionSyllablePenalty = 0.0;
+    double completionLetterPenalty = 0.0;
+    int presentationBand = 0;
+    double presentationBandPenalty = 0.0;
+    double total = 0.0;
+};
+
+MatchBiasDetails matchBiasDetails(const RankedCandidate& candidate,
+                                 int inputLength) {
     const bool consumesAll =
         candidate.consumedRawLength == inputLength;
-    const int trailingInputLength =
-        std::max(0, inputLength - candidate.consumedRawLength);
     const bool completesEverySyllable =
         candidate.syllableCount > 0 &&
         candidate.completedSyllableCount == candidate.syllableCount &&
         candidate.missingLetterCount == 0;
-    return (consumesAll ? kCutAtInputEndBonus : 0.0) -
-           static_cast<double>(trailingInputLength) *
-               kTrailingInputPenaltyPerCharacter +
-           (consumesAll && completesEverySyllable
-                ? kCompleteCompositionBonus
-                : 0.0) +
-           static_cast<double>(candidate.consumedRawLength) *
-               kConsumedCharacterBonus +
-           static_cast<double>(candidate.completedSyllableCount) *
-               kCompletedSyllableBonus -
-           static_cast<double>(candidate.missingLetterCount) *
-               kMissingLetterPenalty -
-           static_cast<double>(
-               std::max(0, candidate.syllableCount - 1)) *
-               kAdditionalSyllablePenalty -
-           static_cast<double>(
-               candidatePresentationBand(candidate)) *
-               kPresentationBandPenalty;
+
+    MatchBiasDetails details;
+    details.cutAtInputEndBonus =
+        consumesAll ? kCutAtInputEndBonus : 0.0;
+    details.trailingInputLength =
+        std::max(0, inputLength - candidate.consumedRawLength);
+    details.trailingInputPenalty =
+        -static_cast<double>(details.trailingInputLength) *
+        kTrailingInputPenaltyPerCharacter;
+    details.completeCompositionBonus =
+        !candidate.isCompletion && consumesAll && completesEverySyllable
+            ? kCompleteCompositionBonus
+            : 0.0;
+    details.consumedCharacterBonus =
+        static_cast<double>(candidate.consumedRawLength) *
+        kConsumedCharacterBonus;
+    details.completedSyllableBonus =
+        static_cast<double>(candidate.completedSyllableCount) *
+        kCompletedSyllableBonus;
+    details.missingLetterPenalty =
+        -static_cast<double>(candidate.missingLetterCount) *
+        kMissingLetterPenalty;
+    details.additionalSyllablePenalty =
+        -static_cast<double>(
+            std::max(0, candidate.syllableCount - 1)) *
+        kAdditionalSyllablePenalty;
+    details.completionSyllableCount =
+        candidate.isCompletion ? candidate.completionSyllableCount : 0;
+    details.completionLetterCount =
+        candidate.isCompletion ? candidate.completionLetterCount : 0;
+    details.completionFixedPenalty =
+        candidate.isCompletion ? -kPhraseCompletionFixedPenalty : 0.0;
+    details.completionSyllablePenalty =
+        -static_cast<double>(details.completionSyllableCount) *
+        kPhraseCompletionSyllablePenalty;
+    details.completionLetterPenalty =
+        -static_cast<double>(details.completionLetterCount) *
+        kPhraseCompletionLetterPenalty;
+    details.presentationBand = candidatePresentationBand(candidate);
+    details.presentationBandPenalty =
+        -static_cast<double>(details.presentationBand) *
+        kPresentationBandPenalty;
+    details.total =
+        details.cutAtInputEndBonus + details.trailingInputPenalty +
+        details.completeCompositionBonus +
+        details.consumedCharacterBonus +
+        details.completedSyllableBonus + details.missingLetterPenalty +
+        details.additionalSyllablePenalty +
+        details.completionFixedPenalty +
+        details.completionSyllablePenalty +
+        details.completionLetterPenalty +
+        details.presentationBandPenalty;
+    return details;
+}
+
+void populateRankingBreakdown(RankedCandidate& candidate, int inputLength) {
+    auto& breakdown = candidate.breakdown;
+    breakdown.basePriority =
+        static_cast<double>(candidate.definition.basePriority);
+    breakdown.globalRawSelectionCount =
+        std::max(0, candidate.selectionCountRaw);
+    breakdown.globalSelectionOffset = candidate.selectionCountOffset;
+    breakdown.globalSelectionCount =
+        std::max(0, candidate.selectionCount);
+    breakdown.globalSelectionScore =
+        std::log2(1.0 +
+                  static_cast<double>(breakdown.globalSelectionCount)) *
+        kSelectionScorePerDoubling;
+    breakdown.routeRawSelectionCount =
+        std::max(0, candidate.routeSelectionCountRaw);
+    breakdown.routeSelectionOffset =
+        candidate.routeSelectionCountOffset;
+    breakdown.routeSelectionCount =
+        std::max(0, candidate.routeSelectionCount);
+    breakdown.routeSelectionScore =
+        std::log2(1.0 +
+                  static_cast<double>(breakdown.routeSelectionCount)) *
+        kRouteScorePerDoubling;
+    breakdown.globalRecentUsage =
+        std::max(0.0, candidate.globalRecentUsage);
+    breakdown.globalRecentScore =
+        breakdown.globalRecentUsage * kGlobalRecentScorePerUsage;
+    breakdown.routeRecentUsage =
+        std::max(0.0, candidate.routeRecentUsage);
+    breakdown.routeRecentScore =
+        breakdown.routeRecentUsage * kRouteRecentScorePerUsage;
+    breakdown.userScore =
+        breakdown.basePriority + breakdown.globalSelectionScore +
+        breakdown.routeRecentScore + breakdown.routeSelectionScore +
+        breakdown.globalRecentScore;
+
+    const auto match = matchBiasDetails(candidate, inputLength);
+    breakdown.cutAtInputEndBonus = match.cutAtInputEndBonus;
+    breakdown.trailingInputLength = match.trailingInputLength;
+    breakdown.trailingInputPenalty = match.trailingInputPenalty;
+    breakdown.completeCompositionBonus = match.completeCompositionBonus;
+    breakdown.consumedCharacterBonus = match.consumedCharacterBonus;
+    breakdown.completedSyllableBonus = match.completedSyllableBonus;
+    breakdown.missingLetterPenalty = match.missingLetterPenalty;
+    breakdown.additionalSyllablePenalty =
+        match.additionalSyllablePenalty;
+    breakdown.completionSyllableCount = match.completionSyllableCount;
+    breakdown.completionLetterCount = match.completionLetterCount;
+    breakdown.completionFixedPenalty = match.completionFixedPenalty;
+    breakdown.completionSyllablePenalty =
+        match.completionSyllablePenalty;
+    breakdown.completionLetterPenalty =
+        match.completionLetterPenalty;
+    breakdown.presentationBand = match.presentationBand;
+    breakdown.presentationBandPenalty = match.presentationBandPenalty;
+    breakdown.matchBias = match.total;
+    breakdown.totalScore = breakdown.userScore + breakdown.matchBias;
 }
 
 QStringList pinyinSyllables(const QString& pinyin) {
@@ -255,15 +381,139 @@ SyllablePrefixMatch bestSyllablePrefixAlignment(
     return best;
 }
 
+struct PhraseCompletionMatch {
+    bool matched = false;
+    int consumedRawLength = 0;
+    int completedSyllableCount = 0;
+    int missingLetterCount = 0;
+    int completionSyllableCount = 0;
+    int completionLetterCount = 0;
+};
+
+PhraseCompletionMatch bestPhraseCompletionAlignment(
+    const QStringList& syllables, const QString& input,
+    SegmentTransformCache& transforms, bool allowLongRawSegments) {
+    if (syllables.isEmpty() || input.isEmpty()) {
+        return {};
+    }
+
+    struct CompletionPath {
+        bool matched = false;
+        int matchedSyllableCount = 0;
+        int completedSyllableCount = 0;
+        int missingLetterCount = 0;
+        int matchedTargetLetterCount = 0;
+    };
+
+    const int inputLength = static_cast<int>(input.size());
+    int totalTargetLetterCount = 0;
+    for (const auto& syllable : syllables) {
+        totalTargetLetterCount += static_cast<int>(syllable.size());
+    }
+
+    QVector<CompletionPath> reachable(inputLength + 1);
+    reachable[0].matched = true;
+    PhraseCompletionMatch best;
+    for (int syllableIndex = 0; syllableIndex < syllables.size();
+         ++syllableIndex) {
+        const auto& syllable = syllables.at(syllableIndex);
+        const int syllableLength = static_cast<int>(syllable.size());
+        QVector<CompletionPath> next(inputLength + 1);
+        for (int position = 0; position < inputLength; ++position) {
+            if (!reachable.at(position).matched) {
+                continue;
+            }
+            const int remainingLength = inputLength - position;
+            const int maxLength =
+                allowLongRawSegments
+                    ? remainingLength
+                    : std::min(syllableLength, remainingLength);
+            for (int length = 1; length <= maxLength; ++length) {
+                const auto transformedPrefixes =
+                    transformedSyllablePrefixes(
+                        transforms, position, length, syllable);
+                for (const auto& transformed : transformedPrefixes) {
+                    CompletionPath candidate = reachable.at(position);
+                    candidate.matched = true;
+                    ++candidate.matchedSyllableCount;
+                    candidate.completedSyllableCount +=
+                        transformed.size() == syllableLength ? 1 : 0;
+                    candidate.missingLetterCount +=
+                        syllableLength - transformed.size();
+                    candidate.matchedTargetLetterCount +=
+                        static_cast<int>(transformed.size());
+
+                    auto& target = next[position + length];
+                    if (!target.matched ||
+                        candidate.completedSyllableCount >
+                            target.completedSyllableCount ||
+                        (candidate.completedSyllableCount ==
+                             target.completedSyllableCount &&
+                         candidate.missingLetterCount <
+                             target.missingLetterCount) ||
+                        (candidate.completedSyllableCount ==
+                             target.completedSyllableCount &&
+                         candidate.missingLetterCount ==
+                             target.missingLetterCount &&
+                         candidate.matchedTargetLetterCount >
+                             target.matchedTargetLetterCount)) {
+                        target = candidate;
+                    }
+                }
+            }
+        }
+        reachable = std::move(next);
+
+        const auto& terminal = reachable.at(inputLength);
+        if (!terminal.matched) {
+            continue;
+        }
+
+        const int completionLetterCount =
+            totalTargetLetterCount - terminal.matchedTargetLetterCount;
+        if (completionLetterCount <= 0) {
+            continue;
+        }
+
+        PhraseCompletionMatch candidate;
+        candidate.matched = true;
+        candidate.consumedRawLength = inputLength;
+        candidate.completedSyllableCount =
+            terminal.completedSyllableCount;
+        candidate.missingLetterCount = terminal.missingLetterCount;
+        candidate.completionSyllableCount =
+            static_cast<int>(syllables.size()) -
+            terminal.matchedSyllableCount;
+        candidate.completionLetterCount = completionLetterCount;
+
+        const int candidatePenalty =
+            candidate.completionSyllableCount *
+                static_cast<int>(kPhraseCompletionSyllablePenalty) +
+            candidate.completionLetterCount *
+                static_cast<int>(kPhraseCompletionLetterPenalty);
+        const int bestPenalty =
+            best.completionSyllableCount *
+                static_cast<int>(kPhraseCompletionSyllablePenalty) +
+            best.completionLetterCount *
+                static_cast<int>(kPhraseCompletionLetterPenalty);
+        if (!best.matched || candidatePenalty < bestPenalty ||
+            (candidatePenalty == bestPenalty &&
+             candidate.completionSyllableCount <
+                 best.completionSyllableCount) ||
+            (candidatePenalty == bestPenalty &&
+             candidate.completionSyllableCount ==
+                 best.completionSyllableCount &&
+             candidate.completedSyllableCount >
+                 best.completedSyllableCount)) {
+            best = candidate;
+        }
+    }
+    return best;
+}
+
 bool betterCharacterVariant(const RankedCandidate& candidate,
                             const RankedCandidate& current,
                             int inputLength) {
-    if (candidate.definition.basePriority !=
-        current.definition.basePriority) {
-        return candidate.definition.basePriority >
-               current.definition.basePriority;
-    }
-
     const bool candidateConsumesAll =
         candidate.consumedRawLength == inputLength;
     const bool currentConsumesAll =
@@ -275,9 +525,6 @@ bool betterCharacterVariant(const RankedCandidate& candidate,
         return candidate.consumedRawLength >
                current.consumedRawLength;
     }
-    if (std::abs(candidate.score - current.score) > 0.0001) {
-        return candidate.score > current.score;
-    }
     if (candidate.completedSyllableCount !=
         current.completedSyllableCount) {
         return candidate.completedSyllableCount >
@@ -286,6 +533,14 @@ bool betterCharacterVariant(const RankedCandidate& candidate,
     if (candidate.missingLetterCount != current.missingLetterCount) {
         return candidate.missingLetterCount <
                current.missingLetterCount;
+    }
+    if (std::abs(candidate.score - current.score) > 0.0001) {
+        return candidate.score > current.score;
+    }
+    if (candidate.definition.basePriority !=
+        current.definition.basePriority) {
+        return candidate.definition.basePriority >
+               current.definition.basePriority;
     }
     if (candidate.selectionCount != current.selectionCount) {
         return candidate.selectionCount > current.selectionCount;
@@ -327,10 +582,13 @@ QVector<RankedCandidate> RankingEngine::rank(const QString& rawInput, qint64 now
             continue;
         }
 
-        const auto& stats = preferences_.statsFor(candidate.text);
+        const auto& stats =
+            preferences_.statsFor(candidate.text, candidate.pinyin);
+        const int globalSelectionCount = effectiveSelectionCount(
+            stats.selectionCount, stats.selectionCountOffset);
         double score = matchingScore;
         score += static_cast<double>(candidate.basePriority) * 2.0;
-        score += std::log1p(static_cast<double>(stats.selectionCount)) * 42.0;
+        score += std::log1p(static_cast<double>(globalSelectionCount)) * 42.0;
 
         if (stats.lastSelectedMs > 0) {
             const double ageDays =
@@ -344,7 +602,9 @@ QVector<RankedCandidate> RankingEngine::rank(const QString& rawInput, qint64 now
         ranked.definition = candidate;
         ranked.matchScore = matchingScore;
         ranked.score = score;
-        ranked.selectionCount = stats.selectionCount;
+        ranked.selectionCountRaw = stats.selectionCount;
+        ranked.selectionCount = globalSelectionCount;
+        ranked.selectionCountOffset = stats.selectionCountOffset;
         ranked.lastSelectedMs = stats.lastSelectedMs;
         matches.append(ranked);
     }
@@ -368,11 +628,13 @@ QVector<RankedCandidate> RankingEngine::rank(const QString& rawInput, qint64 now
 QVector<RankedCandidate> RankingEngine::rankComposition(
     const QString& rawInput, const UserPhraseStore& phrases,
     const InputRuleStore& rules, const InputRouteStore& routes,
-    qint64 nowMs) const {
+    qint64 nowMs, bool allowPhraseCompletion) const {
     const auto normalizedInput = normalize(rawInput);
     if (normalizedInput.isEmpty()) {
         return {};
     }
+    const int inputLength =
+        static_cast<int>(normalizedInput.size());
 
     QVector<RankedCandidate> matches;
     QSet<QString> seenSingleCharacters;
@@ -390,6 +652,7 @@ QVector<RankedCandidate> RankingEngine::rankComposition(
 
     const auto candidateIndices =
         repository_.candidateIndicesForInitials(possibleInitials);
+    const auto currentSelectionSequence = routes.selectionSequence();
     matches.reserve(candidateIndices.size() + phrases.phrases().size());
     QHash<QString, SyllablePrefixMatch> alignmentCache;
     for (const int candidateIndex : candidateIndices) {
@@ -423,20 +686,38 @@ QVector<RankedCandidate> RankingEngine::rankComposition(
         }
         seenSingleCharacters.insert(key);
 
-        const auto& stats = preferences_.statsFor(candidate.text);
+        const auto& stats =
+            preferences_.statsFor(candidate.text, candidatePinyin);
         const auto routeKey = InputRouteStore::keyFor(
             candidate.text, candidate.pinyin, normalizedInput);
         const auto& routeStats = routes.statsForKey(routeKey);
+        const int globalSelectionCount = effectiveSelectionCount(
+            stats.selectionCount, stats.selectionCountOffset);
+        const int routeSelectionCount = effectiveSelectionCount(
+            routeStats.selectionCount, routeStats.selectionCountOffset);
+        const double globalRecentUsage = decayedRecentUsage(
+            stats.recentUsage, stats.recentSequence,
+            currentSelectionSequence);
+        const double routeRecentUsage = decayedRecentUsage(
+            routeStats.recentUsage, routeStats.recentSequence,
+            currentSelectionSequence);
         RankedCandidate ranked;
         ranked.definition = candidate;
         ranked.kind = CandidateKind::Character;
-        ranked.selectionCount = stats.selectionCount;
+        ranked.selectionCountRaw = stats.selectionCount;
+        ranked.selectionCount = globalSelectionCount;
+        ranked.selectionCountOffset = stats.selectionCountOffset;
         ranked.lastSelectedMs = stats.lastSelectedMs;
-        ranked.routeSelectionCount = routeStats.selectionCount;
+        ranked.routeSelectionCountRaw = routeStats.selectionCount;
+        ranked.routeSelectionCount = routeSelectionCount;
+        ranked.routeSelectionCountOffset = routeStats.selectionCountOffset;
         ranked.routeLastSelectedMs = routeStats.lastSelectedMs;
+        ranked.globalRecentUsage = globalRecentUsage;
+        ranked.routeRecentUsage = routeRecentUsage;
         ranked.score = userRankingScore(
-            candidate.basePriority, stats.selectionCount,
-            routeStats.selectionCount);
+            candidate.basePriority, globalSelectionCount,
+            routeSelectionCount, globalRecentUsage,
+            routeRecentUsage);
         ranked.consumedRawLength = alignment.consumedRawLength;
         ranked.syllableCount = 1;
         ranked.completedSyllableCount =
@@ -446,23 +727,44 @@ QVector<RankedCandidate> RankingEngine::rankComposition(
         matches.append(ranked);
     }
 
-    for (const auto& phrase : phrases.phrases()) {
-        const auto phrasePinyin = normalize(phrase.pinyin);
+    struct PhraseAlignmentCache {
+        QStringList syllables;
+        SyllablePrefixMatch alignment;
+        PhraseCompletionMatch completion;
+    };
+    QHash<QString, PhraseAlignmentCache> phraseAlignmentCache;
+    for (const int phraseIndex :
+         phrases.phraseIndicesForInitials(possibleInitials)) {
+        const auto& phrase = phrases.phrases().at(phraseIndex);
+        const auto& phrasePinyin =
+            phrases.normalizedPinyinAt(phraseIndex);
         if (phrasePinyin.isEmpty() ||
             !possibleInitials.contains(phrasePinyin.front())) {
             continue;
         }
 
-        const auto phraseSyllables = pinyinSyllables(phrase.pinyin);
-        const auto alignments = collectSyllablePrefixAlignments(
-            phraseSyllables, normalizedInput, transforms,
-            allowLongRawSegments);
-        if (alignments.isEmpty()) {
-            continue;
+        auto cacheIterator =
+            phraseAlignmentCache.find(phrase.pinyin);
+        if (cacheIterator == phraseAlignmentCache.end()) {
+            PhraseAlignmentCache cache;
+            cache.syllables = pinyinSyllables(phrase.pinyin);
+            const auto alignments = collectSyllablePrefixAlignments(
+                cache.syllables, normalizedInput, transforms,
+                allowLongRawSegments);
+            cache.alignment = bestSyllablePrefixAlignment(
+                alignments, inputLength);
+            if (!cache.alignment.matched && allowPhraseCompletion) {
+                cache.completion = bestPhraseCompletionAlignment(
+                    cache.syllables, normalizedInput, transforms,
+                    allowLongRawSegments);
+            }
+            cacheIterator =
+                phraseAlignmentCache.insert(phrase.pinyin, cache);
         }
-        const auto alignment = bestSyllablePrefixAlignment(
-            alignments, static_cast<int>(normalizedInput.size()));
-        if (!alignment.matched) {
+        const auto& phraseSyllables = cacheIterator->syllables;
+        const auto& alignment = cacheIterator->alignment;
+        const auto& completion = cacheIterator->completion;
+        if (!alignment.matched && !completion.matched) {
             continue;
         }
 
@@ -470,23 +772,50 @@ QVector<RankedCandidate> RankingEngine::rankComposition(
         const auto routeKey = InputRouteStore::keyFor(
             phrase.text, phrase.pinyin, normalizedInput);
         const auto& routeStats = routes.statsForKey(routeKey);
+        const int globalSelectionCount = effectiveSelectionCount(
+            phrase.selectionCount, phrase.selectionCountOffset);
+        const int routeSelectionCount = effectiveSelectionCount(
+            routeStats.selectionCount, routeStats.selectionCountOffset);
+        const double globalRecentUsage = decayedRecentUsage(
+            phrase.recentUsage, phrase.recentSequence,
+            currentSelectionSequence);
+        const double routeRecentUsage = decayedRecentUsage(
+            routeStats.recentUsage, routeStats.recentSequence,
+            currentSelectionSequence);
         ranked.definition.text = phrase.text;
         ranked.definition.pinyin = phrase.pinyin;
         ranked.definition.basePriority = phrase.basePriority;
         ranked.definition.standardLevel = 0;
         ranked.kind = CandidateKind::UserPhrase;
-        ranked.selectionCount = phrase.selectionCount;
+        ranked.selectionCountRaw = phrase.selectionCount;
+        ranked.selectionCount = globalSelectionCount;
+        ranked.selectionCountOffset = phrase.selectionCountOffset;
         ranked.lastSelectedMs = phrase.lastSelectedMs;
-        ranked.routeSelectionCount = routeStats.selectionCount;
+        ranked.routeSelectionCountRaw = routeStats.selectionCount;
+        ranked.routeSelectionCount = routeSelectionCount;
+        ranked.routeSelectionCountOffset = routeStats.selectionCountOffset;
         ranked.routeLastSelectedMs = routeStats.lastSelectedMs;
+        ranked.globalRecentUsage = globalRecentUsage;
+        ranked.routeRecentUsage = routeRecentUsage;
         ranked.score = userRankingScore(
-            phrase.basePriority, phrase.selectionCount,
-            routeStats.selectionCount);
-        ranked.consumedRawLength = alignment.consumedRawLength;
+            phrase.basePriority, globalSelectionCount,
+            routeSelectionCount, globalRecentUsage,
+            routeRecentUsage);
+        ranked.consumedRawLength =
+            alignment.matched ? alignment.consumedRawLength
+                              : completion.consumedRawLength;
         ranked.syllableCount = static_cast<int>(phraseSyllables.size());
         ranked.completedSyllableCount =
-            alignment.completedSyllableCount;
-        ranked.missingLetterCount = alignment.missingLetterCount;
+            alignment.matched ? alignment.completedSyllableCount
+                              : completion.completedSyllableCount;
+        ranked.missingLetterCount =
+            alignment.matched ? alignment.missingLetterCount
+                              : completion.missingLetterCount;
+        ranked.isCompletion = !alignment.matched;
+        ranked.completionSyllableCount =
+            ranked.isCompletion ? completion.completionSyllableCount : 0;
+        ranked.completionLetterCount =
+            ranked.isCompletion ? completion.completionLetterCount : 0;
         ranked.readingGroup =
             phraseSyllables.isEmpty() ? phrasePinyin
                                       : phraseSyllables.first();
@@ -496,7 +825,6 @@ QVector<RankedCandidate> RankingEngine::rankComposition(
     QVector<RankedCandidate> uniqueMatches;
     uniqueMatches.reserve(matches.size());
     QHash<QString, int> characterMatchIndices;
-    const int inputLength = static_cast<int>(normalizedInput.size());
     for (auto& match : matches) {
         if (match.kind != CandidateKind::Character) {
             uniqueMatches.append(std::move(match));
@@ -519,15 +847,15 @@ QVector<RankedCandidate> RankingEngine::rankComposition(
         }
     }
 
+    for (auto& match : uniqueMatches) {
+        populateRankingBreakdown(match, inputLength);
+    }
+
     std::stable_sort(
         uniqueMatches.begin(), uniqueMatches.end(),
-        [&normalizedInput](const auto& left, const auto& right) {
-        const int inputLength =
-            static_cast<int>(normalizedInput.size());
-        const double leftTotalScore =
-            left.score + matchBias(left, inputLength);
-        const double rightTotalScore =
-            right.score + matchBias(right, inputLength);
+        [inputLength](const auto& left, const auto& right) {
+        const double leftTotalScore = left.breakdown.totalScore;
+        const double rightTotalScore = right.breakdown.totalScore;
         if (std::abs(leftTotalScore - rightTotalScore) > 0.0001) {
             return leftTotalScore > rightTotalScore;
         }
@@ -537,9 +865,9 @@ QVector<RankedCandidate> RankingEngine::rankComposition(
         }
 
         const bool leftConsumesAll =
-            left.consumedRawLength == normalizedInput.size();
+            left.consumedRawLength == inputLength;
         const bool rightConsumesAll =
-            right.consumedRawLength == normalizedInput.size();
+            right.consumedRawLength == inputLength;
         if (leftConsumesAll != rightConsumesAll) {
             return leftConsumesAll;
         }
@@ -570,6 +898,14 @@ QVector<RankedCandidate> RankingEngine::rankComposition(
         if (left.routeSelectionCount != right.routeSelectionCount) {
             return left.routeSelectionCount > right.routeSelectionCount;
         }
+        if (std::abs(left.globalRecentUsage - right.globalRecentUsage) >
+            0.0001) {
+            return left.globalRecentUsage > right.globalRecentUsage;
+        }
+        if (std::abs(left.routeRecentUsage - right.routeRecentUsage) >
+            0.0001) {
+            return left.routeRecentUsage > right.routeRecentUsage;
+        }
         if (left.lastSelectedMs != right.lastSelectedMs) {
             return left.lastSelectedMs > right.lastSelectedMs;
         }
@@ -584,7 +920,136 @@ QVector<RankedCandidate> RankingEngine::rankComposition(
         }
         return left.definition.text < right.definition.text;
     });
+
+    const bool hasRegularMatch = std::any_of(
+        uniqueMatches.cbegin(), uniqueMatches.cend(),
+        [](const auto& candidate) { return !candidate.isCompletion; });
+    if (!hasRegularMatch) {
+        uniqueMatches.clear();
+    } else if (!uniqueMatches.isEmpty() &&
+               uniqueMatches.first().isCompletion) {
+        const auto firstRegular = std::find_if(
+            uniqueMatches.begin(), uniqueMatches.end(),
+            [](const auto& candidate) { return !candidate.isCompletion; });
+        std::rotate(uniqueMatches.begin(), firstRegular,
+                    std::next(firstRegular));
+    }
     return uniqueMatches;
+}
+
+QVector<SuffixSuggestion> RankingEngine::rankSuffixSuggestions(
+    const QString& baseText, const UserPhraseStore& phrases,
+    qint64 currentSelectionSequence) const {
+    const auto cleanBase = baseText.trimmed();
+    if (cleanBase.size() < 2) {
+        return {};
+    }
+
+    QHash<QString, SuffixSuggestion> bySuffix;
+    for (const int phraseIndex :
+         phrases.phraseIndicesWithPrefix(cleanBase, true)) {
+        const auto& phrase = phrases.phrases().at(phraseIndex);
+        SuffixSuggestion suggestion;
+        suggestion.kind = SuggestionKind::Suffix;
+        suggestion.fromText = cleanBase;
+        suggestion.suffix = phrase.text.mid(cleanBase.size());
+        suggestion.phraseText = phrase.text;
+        suggestion.pinyin = phrase.pinyin;
+        suggestion.basePriority = phrase.basePriority;
+        const int globalSelectionCount = effectiveSelectionCount(
+            phrase.selectionCount, phrase.selectionCountOffset);
+        suggestion.selectionCount = globalSelectionCount;
+        suggestion.lastSelectedMs = phrase.lastSelectedMs;
+        suggestion.recentUsage = decayedRecentUsage(
+            phrase.recentUsage, phrase.recentSequence,
+            currentSelectionSequence);
+        suggestion.score =
+            static_cast<double>(phrase.basePriority) +
+            std::log2(1.0 +
+                      static_cast<double>(
+                          globalSelectionCount)) *
+                kSelectionScorePerDoubling +
+            suggestion.recentUsage * kGlobalRecentScorePerUsage;
+
+        auto iterator = bySuffix.find(suggestion.suffix);
+        if (iterator == bySuffix.end() ||
+            suggestion.score > iterator->score) {
+            bySuffix.insert(suggestion.suffix, suggestion);
+        }
+    }
+
+    QVector<SuffixSuggestion> suggestions;
+    suggestions.reserve(bySuffix.size());
+    for (auto iterator = bySuffix.cbegin();
+         iterator != bySuffix.cend(); ++iterator) {
+        suggestions.append(iterator.value());
+    }
+    std::stable_sort(
+        suggestions.begin(), suggestions.end(),
+        [](const auto& left, const auto& right) {
+            if (std::abs(left.score - right.score) > 0.0001) {
+                return left.score > right.score;
+            }
+            if (left.selectionCount != right.selectionCount) {
+                return left.selectionCount > right.selectionCount;
+            }
+            if (left.basePriority != right.basePriority) {
+                return left.basePriority > right.basePriority;
+            }
+            return left.suffix < right.suffix;
+        });
+    return suggestions;
+}
+
+QVector<SuffixSuggestion> RankingEngine::rankContinuationSuggestions(
+    const QString& fromText, const ContinuationStore& continuations,
+    qint64 currentSelectionSequence) const {
+    const auto cleanFrom = fromText.trimmed();
+    if (cleanFrom.isEmpty()) {
+        return {};
+    }
+
+    QVector<SuffixSuggestion> suggestions;
+    const auto pairs = continuations.pairsFor(cleanFrom);
+    suggestions.reserve(pairs.size());
+    for (const auto& pair : pairs) {
+        const auto recentUsage = decayedRecentUsage(
+            pair.recentUsage, pair.recentSequence,
+            currentSelectionSequence);
+        SuffixSuggestion suggestion;
+        suggestion.kind = SuggestionKind::Continuation;
+        suggestion.fromText = cleanFrom;
+        suggestion.suffix = pair.toText;
+        suggestion.phraseText = pair.toText;
+        suggestion.basePriority = kDefaultUserPhraseBasePriority;
+        suggestion.selectionCount = pair.selectionCount;
+        suggestion.lastSelectedMs = pair.lastSelectedMs;
+        suggestion.recentUsage = recentUsage;
+        suggestion.score =
+            static_cast<double>(kDefaultUserPhraseBasePriority) +
+            std::log2(
+                1.0 + static_cast<double>(
+                          std::max(0, pair.selectionCount))) *
+                kContinuationScorePerDoubling +
+            recentUsage * kContinuationRecentScorePerUsage;
+        suggestions.append(suggestion);
+    }
+
+    std::stable_sort(
+        suggestions.begin(), suggestions.end(),
+        [](const auto& left, const auto& right) {
+            if (std::abs(left.score - right.score) > 0.0001) {
+                return left.score > right.score;
+            }
+            if (std::abs(left.recentUsage - right.recentUsage) > 0.0001) {
+                return left.recentUsage > right.recentUsage;
+            }
+            if (left.lastSelectedMs != right.lastSelectedMs) {
+                return left.lastSelectedMs > right.lastSelectedMs;
+            }
+            return left.suffix < right.suffix;
+        });
+    return suggestions;
 }
 
 QVector<int> RankingEngine::syllableBoundaryOffsets(
@@ -675,9 +1140,12 @@ double RankingEngine::scoreCandidate(const CandidateDefinition& candidate,
         return 0.0;
     }
 
-    const auto& stats = preferences_.statsFor(candidate.text);
+    const auto& stats =
+        preferences_.statsFor(candidate.text, candidate.pinyin);
+    const int globalSelectionCount = effectiveSelectionCount(
+        stats.selectionCount, stats.selectionCountOffset);
     double score = matching + static_cast<double>(candidate.basePriority) * 2.0;
-    score += std::log1p(static_cast<double>(stats.selectionCount)) * 42.0;
+    score += std::log1p(static_cast<double>(globalSelectionCount)) * 42.0;
     if (stats.lastSelectedMs > 0) {
         const double ageDays =
             std::max(0.0, static_cast<double>(nowMs - stats.lastSelectedMs) /

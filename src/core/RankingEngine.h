@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/CandidateRepository.h"
+#include "core/ContinuationStore.h"
 #include "core/InputRuleStore.h"
 #include "core/InputRouteStore.h"
 #include "core/Models.h"
@@ -20,7 +21,14 @@ public:
                                              const UserPhraseStore& phrases,
                                              const InputRuleStore& rules,
                                              const InputRouteStore& routes,
-                                             qint64 nowMs) const;
+                                             qint64 nowMs,
+                                             bool allowPhraseCompletion) const;
+    QVector<SuffixSuggestion> rankSuffixSuggestions(
+        const QString& baseText, const UserPhraseStore& phrases,
+        qint64 currentSelectionSequence) const;
+    QVector<SuffixSuggestion> rankContinuationSuggestions(
+        const QString& fromText, const ContinuationStore& continuations,
+        qint64 currentSelectionSequence) const;
     static QVector<int> syllableBoundaryOffsets(const QString& pinyin,
                                                 const QString& rawInput,
                                                 int consumedRawLength,

@@ -5,6 +5,7 @@
 
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cmath>
 #include <optional>
 #include <vector>
@@ -184,7 +185,18 @@ std::optional<QPoint> anchorFromSelection(
     return anchorFromTextRange(range.Get());
 }
 
-std::optional<QPoint> locateWithUiAutomation() {
+bool belongsToTargetWindow(HWND window, HWND targetWindow) {
+    if (window == nullptr || targetWindow == nullptr ||
+        !IsWindow(window) || !IsWindow(targetWindow)) {
+        return false;
+    }
+
+    const auto windowRoot = GetAncestor(window, GA_ROOT);
+    const auto targetRoot = GetAncestor(targetWindow, GA_ROOT);
+    return window == targetWindow || targetRoot == windowRoot;
+}
+
+std::optional<QPoint> locateWithUiAutomation(HWND targetWindow) {
     ScopedComApartment com;
     if (!com.usable()) {
         return std::nullopt;
@@ -202,6 +214,23 @@ std::optional<QPoint> locateWithUiAutomation() {
     if (FAILED(automation->GetFocusedElement(
             focusedElement.GetAddressOf())) ||
         focusedElement == nullptr) {
+        return std::nullopt;
+    }
+
+    int focusedProcessId = 0;
+    if (FAILED(focusedElement->get_CurrentProcessId(&focusedProcessId))) {
+        return std::nullopt;
+    }
+
+    const auto focusedWindow = GetForegroundWindow();
+    if (focusedWindow != targetWindow) {
+        return std::nullopt;
+    }
+
+    DWORD targetProcessId = 0;
+    GetWindowThreadProcessId(targetWindow, &targetProcessId);
+    if (targetProcessId == 0 ||
+        static_cast<DWORD>(focusedProcessId) != targetProcessId) {
         return std::nullopt;
     }
 
@@ -229,29 +258,58 @@ std::optional<QPoint> locateWithUiAutomation() {
     if (SUCCEEDED(focusedElement->GetCurrentPatternAs(
             UIA_TextPatternId, IID_PPV_ARGS(textPattern.GetAddressOf()))) &&
         textPattern != nullptr) {
-        return anchorFromSelection(textPattern.Get());
+        if (const auto anchor = anchorFromSelection(textPattern.Get())) {
+            return anchor;
+        }
+    }
+
+    RECT focusedRect{};
+    RECT targetRect{};
+    if (SUCCEEDED(
+            focusedElement->get_CurrentBoundingRectangle(&focusedRect)) &&
+        GetWindowRect(targetWindow, &targetRect) &&
+        !IsRectEmpty(&focusedRect)) {
+        const int focusedWidth = focusedRect.right - focusedRect.left;
+        const int focusedHeight = focusedRect.bottom - focusedRect.top;
+        const int targetWidth = targetRect.right - targetRect.left;
+        const int targetHeight = targetRect.bottom - targetRect.top;
+
+        const bool overlapsTarget =
+            focusedRect.left < targetRect.right &&
+            focusedRect.right > targetRect.left &&
+            focusedRect.top < targetRect.bottom &&
+            focusedRect.bottom > targetRect.top;
+        const bool compactControl =
+            focusedWidth <= std::max(320, targetWidth * 3 / 4) &&
+            focusedHeight <= std::max(120, targetHeight / 2);
+        if (overlapsTarget && compactControl) {
+            return QPoint(
+                static_cast<int>(focusedRect.left),
+                static_cast<int>(focusedRect.bottom));
+        }
     }
     return std::nullopt;
 }
 
 }  // namespace
 
-QPoint CaretLocator::locateNearCaret() {
-    const auto foregroundWindow = GetForegroundWindow();
-    if (foregroundWindow == nullptr) {
-        POINT cursor{};
-        GetCursorPos(&cursor);
-        return QPoint(cursor.x, cursor.y) + QPoint(18, 22);
+std::optional<QPoint> CaretLocator::locateForWindow(
+    std::uintptr_t targetWindowValue) {
+    const auto targetWindow =
+        reinterpret_cast<HWND>(targetWindowValue);
+    if (targetWindow == nullptr || !IsWindow(targetWindow)) {
+        return std::nullopt;
     }
 
-    const auto threadId = GetWindowThreadProcessId(foregroundWindow, nullptr);
+    const auto threadId = GetWindowThreadProcessId(targetWindow, nullptr);
     GUITHREADINFO threadInfo{};
     threadInfo.cbSize = sizeof(GUITHREADINFO);
 
-    if (GetGUIThreadInfo(threadId, &threadInfo)) {
+    if (threadId != 0 && GetGUIThreadInfo(threadId, &threadInfo)) {
         const auto caretWindow =
             threadInfo.hwndCaret != nullptr ? threadInfo.hwndCaret : threadInfo.hwndFocus;
-        if (caretWindow != nullptr && !IsRectEmpty(&threadInfo.rcCaret)) {
+        if (belongsToTargetWindow(caretWindow, targetWindow) &&
+            !IsRectEmpty(&threadInfo.rcCaret)) {
             POINT caretPoint{threadInfo.rcCaret.left, threadInfo.rcCaret.bottom};
             if (ClientToScreen(caretWindow, &caretPoint)) {
                 return QPoint(caretPoint.x, caretPoint.y) + QPoint(2, 5);
@@ -259,10 +317,14 @@ QPoint CaretLocator::locateNearCaret() {
         }
     }
 
-    if (const auto anchor = locateWithUiAutomation()) {
-        return *anchor;
+    if (const auto anchor = locateWithUiAutomation(targetWindow)) {
+        return anchor;
     }
 
+    return std::nullopt;
+}
+
+QPoint CaretLocator::fallbackNearCursor() {
     POINT cursor{};
     GetCursorPos(&cursor);
     return QPoint(cursor.x, cursor.y) + QPoint(18, 22);

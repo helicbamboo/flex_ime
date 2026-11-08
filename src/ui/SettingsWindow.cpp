@@ -1,11 +1,16 @@
 #include "ui/SettingsWindow.h"
 
+#include "core/ContinuationStore.h"
+#include "core/InputRouteStore.h"
+
 #include <QAbstractItemView>
+#include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QEvent>
 #include <QFormLayout>
 #include <QHeaderView>
 #include <QHBoxLayout>
@@ -19,6 +24,7 @@
 #include <QStyle>
 #include <QTabWidget>
 #include <QTableWidget>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -51,6 +57,17 @@ QColor standardLevelColor(int level) {
     default:
         return QColor(116, 111, 105);
     }
+}
+
+QString normalizedSearchText(const QString& value) {
+    QString normalized;
+    normalized.reserve(value.size());
+    for (const QChar character : value) {
+        if (character.isLetterOrNumber()) {
+            normalized.append(character.toLower());
+        }
+    }
+    return normalized;
 }
 
 class CandidateEditorDialog : public QDialog {
@@ -231,6 +248,181 @@ private:
     QLineEdit* toEdit_ = nullptr;
 };
 
+class UsageAdjustmentDialog : public QDialog {
+public:
+    struct RouteEntry {
+        QString key;
+        QString rawInput;
+        int selectionCount = 0;
+        int selectionCountOffset = 0;
+    };
+
+    UsageAdjustmentDialog(QWidget* parent, const QString& text,
+                          const QString& pinyin, int globalSelectionCount,
+                          int globalSelectionCountOffset,
+                          const QVector<RouteEntry>& routes)
+        : QDialog(parent) {
+        setWindowTitle(QStringLiteral("调整使用次数 · %1").arg(text));
+        resize(720, 430);
+        setMinimumSize(620, 360);
+
+        auto* identity = new QLabel(
+            QStringLiteral("%1  ·  %2").arg(text, pinyin), this);
+        identity->setObjectName(QStringLiteral("summary"));
+
+        auto* hint = new QLabel(
+            QStringLiteral(
+                "偏移量会直接加到原始使用次数上，得到有效次数后再进入原有的"
+                "长短期排序公式；有效次数最低按 0 计算。总次数偏移作用于"
+                "当前读音的全部输入路径，不会合并该字其他读音；路径偏移只"
+                "作用于下方对应的完整输入路径。"),
+            this);
+        hint->setWordWrap(true);
+        hint->setObjectName(QStringLiteral("hintLabel"));
+
+        globalSpin_ = new QSpinBox(this);
+        globalSpin_->setRange(-kSelectionCountOffsetLimit,
+                              kSelectionCountOffsetLimit);
+        globalSpin_->setValue(globalSelectionCountOffset);
+        globalSpin_->setAlignment(Qt::AlignCenter);
+        globalEffective_ = new QLabel(this);
+        globalEffective_->setMinimumWidth(150);
+        updateGlobalEffective(globalSelectionCount);
+        connect(globalSpin_, qOverload<int>(&QSpinBox::valueChanged), this,
+                [this, globalSelectionCount](int value) {
+                    const int effective =
+                        effectiveSelectionCount(globalSelectionCount, value);
+                    globalEffective_->setText(
+                        QStringLiteral("有效次数：%1").arg(effective));
+                });
+
+        auto* globalEditor = new QWidget(this);
+        auto* globalLayout = new QHBoxLayout(globalEditor);
+        globalLayout->setContentsMargins(0, 0, 0, 0);
+        globalLayout->setSpacing(12);
+        globalLayout->addWidget(globalSpin_);
+        globalLayout->addWidget(globalEffective_);
+        globalLayout->addStretch(1);
+
+        auto* form = new QFormLayout;
+        form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        form->addRow(
+            QStringLiteral("全部使用次数偏移（原始 %1）")
+                .arg(globalSelectionCount),
+            globalEditor);
+
+        routeTable_ = new QTableWidget(this);
+        routeTable_->setColumnCount(4);
+        routeTable_->setHorizontalHeaderLabels(
+            {QStringLiteral("输入路径"), QStringLiteral("原始次数"),
+             QStringLiteral("手动偏移"), QStringLiteral("有效次数")});
+        routeTable_->horizontalHeader()->setSectionResizeMode(
+            0, QHeaderView::Stretch);
+        for (int column = 1; column < 4; ++column) {
+            routeTable_->horizontalHeader()->setSectionResizeMode(
+                column, QHeaderView::ResizeToContents);
+        }
+        routeTable_->verticalHeader()->setVisible(false);
+        routeTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+        routeTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+        routeTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        routeTable_->setAlternatingRowColors(true);
+        routeTable_->setShowGrid(false);
+        routeTable_->verticalHeader()->setDefaultSectionSize(36);
+        routeTable_->setRowCount(routes.size());
+        for (int row = 0; row < routes.size(); ++row) {
+            const auto& route = routes.at(row);
+            routeKeys_.append(route.key);
+            auto* pathItem = new QTableWidgetItem(route.rawInput);
+            auto* countItem =
+                new QTableWidgetItem(QString::number(route.selectionCount));
+            auto* effectiveItem = new QTableWidgetItem;
+            pathItem->setForeground(QColor(55, 72, 63));
+            countItem->setTextAlignment(Qt::AlignCenter);
+            effectiveItem->setTextAlignment(Qt::AlignCenter);
+
+            auto* offsetSpin = new QSpinBox(routeTable_);
+            offsetSpin->setRange(-kSelectionCountOffsetLimit,
+                                 kSelectionCountOffsetLimit);
+            offsetSpin->setValue(route.selectionCountOffset);
+            offsetSpin->setAlignment(Qt::AlignCenter);
+            offsetSpins_.append(offsetSpin);
+            const int effective = effectiveSelectionCount(
+                route.selectionCount, route.selectionCountOffset);
+            effectiveItem->setText(QString::number(effective));
+            connect(offsetSpin, qOverload<int>(&QSpinBox::valueChanged),
+                    this,
+                    [effectiveItem,
+                     selectionCount = route.selectionCount](int value) {
+                        effectiveItem->setText(QString::number(
+                            effectiveSelectionCount(selectionCount, value)));
+                    });
+
+            routeTable_->setItem(row, 0, pathItem);
+            routeTable_->setItem(row, 1, countItem);
+            routeTable_->setCellWidget(row, 2, offsetSpin);
+            routeTable_->setItem(row, 3, effectiveItem);
+        }
+
+        auto* routesHint = new QLabel(
+            routes.isEmpty()
+                ? QStringLiteral("这个读音还没有记录到具体的完整输入路径。")
+                : QStringLiteral(
+                      "路径按实际输入字符串分别记录。例如 zai'j 与 zaij "
+                      "是两条不同的路径。"),
+            this);
+        routesHint->setObjectName(QStringLiteral("hintLabel"));
+        routesHint->setWordWrap(true);
+
+        auto* buttons = new QDialogButtonBox(
+            QDialogButtonBox::Cancel | QDialogButtonBox::Save, this);
+        buttons->button(QDialogButtonBox::Save)->setText(QStringLiteral("应用"));
+        buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
+        connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+
+        auto* layout = new QVBoxLayout(this);
+        layout->setContentsMargins(22, 20, 22, 18);
+        layout->setSpacing(14);
+        layout->addWidget(identity);
+        layout->addWidget(hint);
+        layout->addLayout(form);
+        layout->addWidget(routesHint);
+        layout->addWidget(routeTable_, 1);
+        layout->addWidget(buttons);
+    }
+
+    int globalSelectionCountOffset() const {
+        return globalSpin_->value();
+    }
+
+    QHash<QString, int> routeSelectionCountOffsets() const {
+        QHash<QString, int> offsets;
+        for (int row = 0; row < offsetSpins_.size(); ++row) {
+            if (row >= routeKeys_.size()) {
+                continue;
+            }
+            offsets.insert(routeKeys_.at(row),
+                           offsetSpins_.at(row)->value());
+        }
+        return offsets;
+    }
+
+private:
+    void updateGlobalEffective(int globalSelectionCount) {
+        globalEffective_->setText(
+            QStringLiteral("有效次数：%1")
+                .arg(effectiveSelectionCount(
+                    globalSelectionCount, globalSpin_->value())));
+    }
+
+    QSpinBox* globalSpin_ = nullptr;
+    QLabel* globalEffective_ = nullptr;
+    QTableWidget* routeTable_ = nullptr;
+    QStringList routeKeys_;
+    QVector<QSpinBox*> offsetSpins_;
+};
+
 }  // namespace
 
 SettingsWindow::SettingsWindow(QWidget* parent) : QWidget(parent) {
@@ -243,11 +435,15 @@ SettingsWindow::SettingsWindow(QWidget* parent) : QWidget(parent) {
 void SettingsWindow::setDataSources(CandidateRepository* repository,
                                     UserPreferenceStore* preferences,
                                     UserPhraseStore* userPhrases,
-                                    InputRuleStore* inputRules) {
+                                    InputRuleStore* inputRules,
+                                    InputRouteStore* inputRoutes,
+                                    ContinuationStore* continuations) {
     repository_ = repository;
     preferences_ = preferences;
     userPhrases_ = userPhrases;
     inputRules_ = inputRules;
+    inputRoutes_ = inputRoutes;
+    continuations_ = continuations;
     refreshTable();
 }
 
@@ -277,35 +473,89 @@ void SettingsWindow::setPunctuationMode(PunctuationMode punctuationMode) {
     refreshStateLabel();
 }
 
-void SettingsWindow::refreshTable() {
-    if (repository_ == nullptr || preferences_ == nullptr ||
-        userPhrases_ == nullptr || inputRules_ == nullptr) {
+void SettingsWindow::setPhraseCompletionEnabled(bool enabled) {
+    if (phraseCompletionCheckBox_ == nullptr ||
+        phraseCompletionCheckBox_->isChecked() == enabled) {
         return;
     }
-    if (!isVisible()) {
+    const QSignalBlocker blocker(phraseCompletionCheckBox_);
+    phraseCompletionCheckBox_->setChecked(enabled);
+}
+
+void SettingsWindow::setSuffixSuggestionsEnabled(bool enabled) {
+    if (suffixSuggestionsCheckBox_ == nullptr ||
+        suffixSuggestionsCheckBox_->isChecked() == enabled) {
+        return;
+    }
+    const QSignalBlocker blocker(suffixSuggestionsCheckBox_);
+    suffixSuggestionsCheckBox_->setChecked(enabled);
+}
+
+void SettingsWindow::setContinuationSuggestionsEnabled(bool enabled) {
+    if (continuationSuggestionsCheckBox_ == nullptr ||
+        continuationSuggestionsCheckBox_->isChecked() == enabled) {
+        return;
+    }
+    const QSignalBlocker blocker(continuationSuggestionsCheckBox_);
+    continuationSuggestionsCheckBox_->setChecked(enabled);
+}
+
+void SettingsWindow::refreshTable() {
+    if (repository_ == nullptr || preferences_ == nullptr ||
+        userPhrases_ == nullptr || inputRules_ == nullptr ||
+        inputRoutes_ == nullptr || continuations_ == nullptr) {
+        return;
+    }
+    if (!shouldRefreshTablesImmediately()) {
         tableRefreshPending_ = true;
         return;
     }
     tableRefreshPending_ = false;
 
-    const int previousRow = table_->currentRow();
+    const int previousCandidateIndex = selectedRow();
     table_->setUpdatesEnabled(false);
     table_->setRowCount(0);
     const auto& candidates = repository_->candidates();
-    table_->setRowCount(candidates.size());
-    candidateRowsByText_.clear();
-    candidateRowsByText_.reserve(candidates.size());
+    const QString query =
+        candidateSearchEdit_ != nullptr
+            ? candidateSearchEdit_->text().trimmed()
+            : QString();
+    QVector<int> matchingCandidateIndices;
+    matchingCandidateIndices.reserve(candidates.size());
+    for (int index = 0; index < candidates.size(); ++index) {
+        if (candidateMatchesSearch(index, query)) {
+            matchingCandidateIndices.append(index);
+        }
+    }
 
-    for (int row = 0; row < candidates.size(); ++row) {
-        const auto& candidate = candidates.at(row);
-        const auto& stats = preferences_->statsFor(candidate.text);
+    table_->setRowCount(matchingCandidateIndices.size());
+    candidateRowsByText_.clear();
+    candidateRowsByText_.reserve(matchingCandidateIndices.size());
+    candidateIndicesByRow_ = matchingCandidateIndices;
+    candidateRowsByIndex_.clear();
+    candidateRowsByIndex_.reserve(matchingCandidateIndices.size());
+
+    for (int row = 0; row < matchingCandidateIndices.size(); ++row) {
+        const int candidateIndex = matchingCandidateIndices.at(row);
+        const auto& candidate = candidates.at(candidateIndex);
+        const auto& stats =
+            preferences_->statsFor(candidate.text, candidate.pinyin);
         candidateRowsByText_[candidate.text].append(row);
+        candidateRowsByIndex_.insert(candidateIndex, row);
 
         auto* textItem = new QTableWidgetItem(candidate.text);
         auto* pinyinItem = new QTableWidgetItem(candidate.pinyin);
         auto* levelItem = new QTableWidgetItem(standardLevelLabel(candidate.standardLevel));
         auto* priorityItem = new QTableWidgetItem(QString::number(candidate.basePriority));
-        auto* selectionItem = new QTableWidgetItem(QString::number(stats.selectionCount));
+        const int effectiveSelections = effectiveSelectionCount(
+            stats.selectionCount, stats.selectionCountOffset);
+        auto* selectionItem =
+            new QTableWidgetItem(QString::number(effectiveSelections));
+        selectionItem->setToolTip(
+            QStringLiteral("原始次数：%1\n手动偏移：%2\n有效次数：%3")
+                .arg(stats.selectionCount)
+                .arg(stats.selectionCountOffset)
+                .arg(effectiveSelections));
         const auto lastUsed =
             stats.lastSelectedMs > 0
                 ? QDateTime::fromMSecsSinceEpoch(stats.lastSelectedMs)
@@ -328,8 +578,17 @@ void SettingsWindow::refreshTable() {
         table_->setItem(row, 5, lastUsedItem);
     }
     table_->setUpdatesEnabled(true);
+    if (candidateSearchCountLabel_ != nullptr) {
+        candidateSearchCountLabel_->setText(
+            query.isEmpty()
+                ? QStringLiteral("共 %1 条").arg(matchingCandidateIndices.size())
+                : QStringLiteral("显示 %1 / %2 条")
+                      .arg(matchingCandidateIndices.size())
+                      .arg(candidates.size()));
+    }
 
     refreshPhrases();
+    refreshContinuations();
 
     const int previousRuleRow = ruleTable_->currentRow();
     ruleTable_->setRowCount(0);
@@ -361,31 +620,37 @@ void SettingsWindow::refreshTable() {
 
     refreshSummary();
 
-    if (previousRow >= 0 && previousRow < table_->rowCount()) {
-        table_->selectRow(previousRow);
+    if (candidateTableRow(previousCandidateIndex) >= 0) {
+        selectCandidateIndex(previousCandidateIndex);
+    } else if (!matchingCandidateIndices.isEmpty()) {
+        selectCandidateIndex(matchingCandidateIndices.first());
+    } else {
+        table_->clearSelection();
     }
     if (previousRuleRow >= 0 && previousRuleRow < ruleTable_->rowCount()) {
         ruleTable_->selectRow(previousRuleRow);
     }
 }
 
-void SettingsWindow::refreshCandidateStats(const QString& text) {
+void SettingsWindow::refreshCandidateStats(const QString& text,
+                                           const QString& pinyin) {
     if (repository_ == nullptr || preferences_ == nullptr ||
         table_ == nullptr) {
         return;
     }
-    if (!isVisible()) {
+    if (!shouldRefreshTablesImmediately()) {
         tableRefreshPending_ = true;
         return;
     }
 
     const auto iterator = candidateRowsByText_.constFind(text);
     if (iterator == candidateRowsByText_.cend()) {
-        tableRefreshPending_ = true;
         return;
     }
 
-    const auto& stats = preferences_->statsFor(text);
+    const auto& stats = preferences_->statsFor(text, pinyin);
+    const int effectiveSelections = effectiveSelectionCount(
+        stats.selectionCount, stats.selectionCountOffset);
     const auto lastUsed =
         stats.lastSelectedMs > 0
             ? QDateTime::fromMSecsSinceEpoch(stats.lastSelectedMs)
@@ -395,10 +660,25 @@ void SettingsWindow::refreshCandidateStats(const QString& text) {
         if (row < 0 || row >= table_->rowCount()) {
             continue;
         }
+        const int candidateIndex = candidateIndicesByRow_.value(row, -1);
+        if (candidateIndex < 0 ||
+            candidateIndex >= repository_->candidates().size()) {
+            continue;
+        }
+        const auto& candidate =
+            repository_->candidates().at(candidateIndex);
+        if (candidate.pinyin.compare(pinyin, Qt::CaseInsensitive) != 0) {
+            continue;
+        }
         auto* selectionItem = table_->item(row, 4);
         auto* lastUsedItem = table_->item(row, 5);
         if (selectionItem != nullptr) {
-            selectionItem->setText(QString::number(stats.selectionCount));
+            selectionItem->setText(QString::number(effectiveSelections));
+            selectionItem->setToolTip(
+                QStringLiteral("原始次数：%1\n手动偏移：%2\n有效次数：%3")
+                    .arg(stats.selectionCount)
+                    .arg(stats.selectionCountOffset)
+                    .arg(effectiveSelections));
         }
         if (lastUsedItem != nullptr) {
             lastUsedItem->setText(lastUsed);
@@ -406,11 +686,51 @@ void SettingsWindow::refreshCandidateStats(const QString& text) {
     }
 }
 
+void SettingsWindow::applyCandidateFilter() {
+    refreshTable();
+}
+
+bool SettingsWindow::candidateMatchesSearch(
+    int candidateIndex, const QString& query) const {
+    if (repository_ == nullptr || candidateIndex < 0 ||
+        candidateIndex >= repository_->candidates().size()) {
+        return false;
+    }
+    if (query.isEmpty()) {
+        return true;
+    }
+
+    const auto& candidate =
+        repository_->candidates().at(candidateIndex);
+    if (candidate.text.contains(query, Qt::CaseInsensitive) ||
+        candidate.pinyin.contains(query, Qt::CaseInsensitive)) {
+        return true;
+    }
+
+    const QString normalizedQuery = normalizedSearchText(query);
+    return !normalizedQuery.isEmpty() &&
+           repository_->normalizedPinyinAt(candidateIndex)
+               .contains(normalizedQuery);
+}
+
+int SettingsWindow::candidateTableRow(int candidateIndex) const {
+    return candidateRowsByIndex_.value(candidateIndex, -1);
+}
+
+void SettingsWindow::selectCandidateIndex(int candidateIndex) {
+    const int row = candidateTableRow(candidateIndex);
+    if (row < 0 || row >= table_->rowCount()) {
+        return;
+    }
+    table_->selectRow(row);
+    table_->scrollToItem(table_->item(row, 0));
+}
+
 void SettingsWindow::refreshPhrases() {
     if (userPhrases_ == nullptr || phraseTable_ == nullptr) {
         return;
     }
-    if (!isVisible()) {
+    if (!shouldRefreshTablesImmediately()) {
         tableRefreshPending_ = true;
         return;
     }
@@ -426,8 +746,15 @@ void SettingsWindow::refreshPhrases() {
         auto* pinyinItem = new QTableWidgetItem(phrase.pinyin);
         auto* priorityItem =
             new QTableWidgetItem(QString::number(phrase.basePriority));
+        const int effectiveSelections = effectiveSelectionCount(
+            phrase.selectionCount, phrase.selectionCountOffset);
         auto* selectionItem =
-            new QTableWidgetItem(QString::number(phrase.selectionCount));
+            new QTableWidgetItem(QString::number(effectiveSelections));
+        selectionItem->setToolTip(
+            QStringLiteral("原始次数：%1\n手动偏移：%2\n有效次数：%3")
+                .arg(phrase.selectionCount)
+                .arg(phrase.selectionCountOffset)
+                .arg(effectiveSelections));
         const auto lastUsed =
             phrase.lastSelectedMs > 0
                 ? QDateTime::fromMSecsSinceEpoch(phrase.lastSelectedMs)
@@ -454,9 +781,84 @@ void SettingsWindow::refreshPhrases() {
     refreshSummary();
 }
 
+void SettingsWindow::refreshContinuations() {
+    if (continuations_ == nullptr || continuationTable_ == nullptr) {
+        return;
+    }
+    if (!shouldRefreshTablesImmediately()) {
+        tableRefreshPending_ = true;
+        return;
+    }
+
+    QString previousFrom;
+    QString previousTo;
+    const int previousRow = continuationTable_->currentRow();
+    if (previousRow >= 0 && previousRow < continuationTable_->rowCount()) {
+        const auto* fromItem =
+            continuationTable_->item(previousRow, 0);
+        const auto* toItem =
+            continuationTable_->item(previousRow, 1);
+        if (fromItem != nullptr && toItem != nullptr) {
+            previousFrom = fromItem->text();
+            previousTo = toItem->text();
+        }
+    }
+
+    continuationTable_->setUpdatesEnabled(false);
+    continuationTable_->setRowCount(0);
+    const auto pairs = continuations_->allPairs();
+    continuationTable_->setRowCount(pairs.size());
+    int selectedRow = -1;
+    for (int row = 0; row < pairs.size(); ++row) {
+        const auto& pair = pairs.at(row);
+        auto* fromItem = new QTableWidgetItem(pair.fromText);
+        auto* toItem = new QTableWidgetItem(pair.toText);
+        auto* selectionItem =
+            new QTableWidgetItem(QString::number(pair.selectionCount));
+        auto* recentUsageItem = new QTableWidgetItem(
+            QString::number(pair.recentUsage, 'f', 3));
+        const auto lastUsed =
+            pair.lastSelectedMs > 0
+                ? QDateTime::fromMSecsSinceEpoch(pair.lastSelectedMs)
+                      .toString(QStringLiteral("MM-dd HH:mm"))
+                : QStringLiteral("从未");
+        auto* lastUsedItem = new QTableWidgetItem(lastUsed);
+
+        selectionItem->setTextAlignment(Qt::AlignCenter);
+        recentUsageItem->setTextAlignment(Qt::AlignCenter);
+        lastUsedItem->setTextAlignment(Qt::AlignCenter);
+        selectionItem->setForeground(
+            pair.selectionCount > 0 ? QColor(26, 107, 88)
+                                    : QColor(116, 111, 105));
+        recentUsageItem->setForeground(QColor(99, 112, 105));
+
+        continuationTable_->setItem(row, 0, fromItem);
+        continuationTable_->setItem(row, 1, toItem);
+        continuationTable_->setItem(row, 2, selectionItem);
+        continuationTable_->setItem(row, 3, recentUsageItem);
+        continuationTable_->setItem(row, 4, lastUsedItem);
+
+        if (pair.fromText == previousFrom && pair.toText == previousTo) {
+            selectedRow = row;
+        }
+    }
+    continuationTable_->setUpdatesEnabled(true);
+
+    if (selectedRow < 0 && continuationTable_->rowCount() > 0) {
+        selectedRow = 0;
+    }
+    if (selectedRow >= 0) {
+        continuationTable_->selectRow(selectedRow);
+    } else {
+        continuationTable_->clearSelection();
+    }
+    refreshSummary();
+}
+
 void SettingsWindow::refreshSummary() {
     if (repository_ == nullptr || userPhrases_ == nullptr ||
-        inputRules_ == nullptr || summaryLabel_ == nullptr) {
+        inputRules_ == nullptr || continuations_ == nullptr ||
+        summaryLabel_ == nullptr) {
         return;
     }
 
@@ -471,13 +873,15 @@ void SettingsWindow::refreshSummary() {
         [](const auto& rule) { return rule.enabled; });
     summaryLabel_->setText(
         QStringLiteral("单字词库 %1 条：规范字 %2 条，扩展 / 异体 %3 条；"
-                       "用户词组 %4 条；输入改写规则 %5 条，启用 %6 条。")
+                       "用户词组 %4 条；输入改写规则 %5 条，启用 %6 条；"
+                       "连锁续写 %7 对。")
             .arg(candidates.size())
             .arg(standardCount)
             .arg(candidates.size() - standardCount)
             .arg(phrases.size())
             .arg(rules.size())
-            .arg(enabledRuleCount));
+            .arg(enabledRuleCount)
+            .arg(continuations_->pairCount()));
 }
 
 void SettingsWindow::closeEvent(QCloseEvent* event) {
@@ -485,11 +889,34 @@ void SettingsWindow::closeEvent(QCloseEvent* event) {
     event->ignore();
 }
 
+void SettingsWindow::changeEvent(QEvent* event) {
+    QWidget::changeEvent(event);
+    if (event->type() != QEvent::ActivationChange ||
+        !tableRefreshPending_ || !isActiveWindow()) {
+        return;
+    }
+    QTimer::singleShot(0, this, [this] {
+        if (tableRefreshPending_ &&
+            shouldRefreshTablesImmediately()) {
+            refreshTable();
+        }
+    });
+}
+
 void SettingsWindow::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
     if (tableRefreshPending_) {
-        refreshTable();
+        QTimer::singleShot(0, this, [this] {
+            if (tableRefreshPending_ &&
+                shouldRefreshTablesImmediately()) {
+                refreshTable();
+            }
+        });
     }
+}
+
+bool SettingsWindow::shouldRefreshTablesImmediately() const {
+    return isVisible() && !isMinimized() && isActiveWindow();
 }
 
 void SettingsWindow::buildUi() {
@@ -532,12 +959,57 @@ void SettingsWindow::buildUi() {
     summaryLabel_ = new QLabel(this);
     summaryLabel_->setObjectName(QStringLiteral("summary"));
 
+    phraseCompletionCheckBox_ = new QCheckBox(
+        QStringLiteral("用户词组向后补全"), this);
+    phraseCompletionCheckBox_->setToolTip(
+        QStringLiteral(
+            "开启后，输入可匹配某个用户词组的前半段并补出剩余音节。"
+            "补全候选最多排第二位；没有普通候选时不显示。"));
+    connect(phraseCompletionCheckBox_, &QCheckBox::toggled, this,
+            &SettingsWindow::phraseCompletionEnabledChanged);
+
+    suffixSuggestionsCheckBox_ = new QCheckBox(
+        QStringLiteral("已确认词组后缀建议"), this);
+    suffixSuggestionsCheckBox_->setToolTip(
+        QStringLiteral(
+            "开启后，确认一个用户词组上屏时，会另外列出以它为前缀的"
+            "已学词组后缀。选择后缀后才会记录该完整词组的使用。"));
+    connect(suffixSuggestionsCheckBox_, &QCheckBox::toggled, this,
+            &SettingsWindow::suffixSuggestionsEnabledChanged);
+
+    continuationSuggestionsCheckBox_ = new QCheckBox(
+        QStringLiteral("连锁续写建议"), this);
+    continuationSuggestionsCheckBox_->setToolTip(
+        QStringLiteral(
+            "开启后，在同一窗口连续确认两个中文词时会记录它们的前后关系。"
+            "确认一个词后，会列出以它为前词的续写候选；只有实际选择"
+            "续写候选才增加该配对的使用次数。"));
+    connect(continuationSuggestionsCheckBox_, &QCheckBox::toggled, this,
+            &SettingsWindow::continuationSuggestionsEnabledChanged);
+
+    auto* completionOptions = new QHBoxLayout;
+    completionOptions->setSpacing(22);
+    completionOptions->addWidget(phraseCompletionCheckBox_);
+    completionOptions->addWidget(suffixSuggestionsCheckBox_);
+    completionOptions->addWidget(continuationSuggestionsCheckBox_);
+    completionOptions->addStretch(1);
+
+    candidateSearchEdit_ = new QLineEdit(this);
+    candidateSearchEdit_->setPlaceholderText(
+        QStringLiteral("搜索汉字或拼音"));
+    candidateSearchEdit_->setClearButtonEnabled(true);
+    candidateSearchCountLabel_ = new QLabel(this);
+    candidateSearchCountLabel_->setObjectName(
+        QStringLiteral("candidateSearchCount"));
+    connect(candidateSearchEdit_, &QLineEdit::textChanged, this,
+            [this](const QString&) { applyCandidateFilter(); });
+
     table_ = new QTableWidget(this);
     table_->setColumnCount(6);
     table_->setHorizontalHeaderLabels(
         {QStringLiteral("词条"), QStringLiteral("完整拼音"),
          QStringLiteral("来源分类"), QStringLiteral("基础优先级"),
-         QStringLiteral("已选"), QStringLiteral("最近使用")});
+         QStringLiteral("有效次数"), QStringLiteral("最近使用")});
     table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
@@ -558,7 +1030,7 @@ void SettingsWindow::buildUi() {
     phraseTable_->setColumnCount(5);
     phraseTable_->setHorizontalHeaderLabels(
         {QStringLiteral("用户词组"), QStringLiteral("完整拼音"),
-         QStringLiteral("优先级"), QStringLiteral("已用"),
+         QStringLiteral("优先级"), QStringLiteral("有效次数"),
          QStringLiteral("最近使用")});
     phraseTable_->horizontalHeader()->setSectionResizeMode(
         0, QHeaderView::Stretch);
@@ -577,6 +1049,30 @@ void SettingsWindow::buildUi() {
     phraseTable_->setAlternatingRowColors(true);
     phraseTable_->setShowGrid(false);
     phraseTable_->verticalHeader()->setDefaultSectionSize(34);
+
+    continuationTable_ = new QTableWidget(this);
+    continuationTable_->setColumnCount(5);
+    continuationTable_->setHorizontalHeaderLabels(
+        {QStringLiteral("前词"), QStringLiteral("接续词"),
+         QStringLiteral("续写选中"), QStringLiteral("短期权重"),
+         QStringLiteral("最近确认")});
+    continuationTable_->horizontalHeader()->setSectionResizeMode(
+        0, QHeaderView::Stretch);
+    continuationTable_->horizontalHeader()->setSectionResizeMode(
+        1, QHeaderView::Stretch);
+    continuationTable_->horizontalHeader()->setSectionResizeMode(
+        2, QHeaderView::ResizeToContents);
+    continuationTable_->horizontalHeader()->setSectionResizeMode(
+        3, QHeaderView::ResizeToContents);
+    continuationTable_->horizontalHeader()->setSectionResizeMode(
+        4, QHeaderView::ResizeToContents);
+    continuationTable_->verticalHeader()->setVisible(false);
+    continuationTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    continuationTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+    continuationTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    continuationTable_->setAlternatingRowColors(true);
+    continuationTable_->setShowGrid(false);
+    continuationTable_->verticalHeader()->setDefaultSectionSize(34);
 
     ruleTable_ = new QTableWidget(this);
     ruleTable_->setColumnCount(4);
@@ -606,9 +1102,21 @@ void SettingsWindow::buildUi() {
     auto* deleteButton = new QPushButton(QStringLiteral("删除"), this);
     auto* upButton = new QPushButton(QStringLiteral("提高优先级"), this);
     auto* downButton = new QPushButton(QStringLiteral("降低优先级"), this);
+    auto* candidateUsageButton =
+        new QPushButton(QStringLiteral("调整使用次数"), this);
+    candidateUsageButton->setToolTip(
+        QStringLiteral("调整总次数或某个具体输入路径的次数偏移。"));
     auto* deletePhraseButton = new QPushButton(QStringLiteral("删除词组"), this);
     auto* phraseUpButton = new QPushButton(QStringLiteral("提高优先级"), this);
     auto* phraseDownButton = new QPushButton(QStringLiteral("降低优先级"), this);
+    auto* phraseUsageButton =
+        new QPushButton(QStringLiteral("调整使用次数"), this);
+    phraseUsageButton->setToolTip(
+        QStringLiteral("调整词组总次数或某个具体输入路径的次数偏移。"));
+    auto* deleteContinuationButton =
+        new QPushButton(QStringLiteral("删除关系"), this);
+    auto* clearContinuationsButton =
+        new QPushButton(QStringLiteral("清空全部"), this);
     auto* addRuleButton = new QPushButton(QStringLiteral("新增规则"), this);
     auto* editRuleButton = new QPushButton(QStringLiteral("编辑"), this);
     auto* toggleRuleButton = new QPushButton(QStringLiteral("启用 / 停用"), this);
@@ -629,12 +1137,20 @@ void SettingsWindow::buildUi() {
             [this] { changeSelectedPriority(5); });
     connect(downButton, &QPushButton::clicked, this,
             [this] { changeSelectedPriority(-5); });
+    connect(candidateUsageButton, &QPushButton::clicked, this,
+            &SettingsWindow::adjustSelectedCandidateUsage);
     connect(deletePhraseButton, &QPushButton::clicked, this,
             &SettingsWindow::deleteSelectedPhrase);
     connect(phraseUpButton, &QPushButton::clicked, this,
             [this] { changeSelectedPhrasePriority(5); });
     connect(phraseDownButton, &QPushButton::clicked, this,
             [this] { changeSelectedPhrasePriority(-5); });
+    connect(phraseUsageButton, &QPushButton::clicked, this,
+            &SettingsWindow::adjustSelectedPhraseUsage);
+    connect(deleteContinuationButton, &QPushButton::clicked, this,
+            &SettingsWindow::deleteSelectedContinuation);
+    connect(clearContinuationsButton, &QPushButton::clicked, this,
+            &SettingsWindow::clearContinuations);
     connect(addRuleButton, &QPushButton::clicked, this,
             &SettingsWindow::addInputRule);
     connect(editRuleButton, &QPushButton::clicked, this,
@@ -661,6 +1177,7 @@ void SettingsWindow::buildUi() {
     primaryActions->addSpacing(12);
     primaryActions->addWidget(upButton);
     primaryActions->addWidget(downButton);
+    primaryActions->addWidget(candidateUsageButton);
     primaryActions->addStretch(1);
 
     auto* phraseActions = new QHBoxLayout;
@@ -669,7 +1186,14 @@ void SettingsWindow::buildUi() {
     phraseActions->addSpacing(12);
     phraseActions->addWidget(phraseUpButton);
     phraseActions->addWidget(phraseDownButton);
+    phraseActions->addWidget(phraseUsageButton);
     phraseActions->addStretch(1);
+
+    auto* continuationActions = new QHBoxLayout;
+    continuationActions->setSpacing(8);
+    continuationActions->addWidget(deleteContinuationButton);
+    continuationActions->addWidget(clearContinuationsButton);
+    continuationActions->addStretch(1);
 
     auto* ruleActions = new QHBoxLayout;
     ruleActions->setSpacing(8);
@@ -686,6 +1210,11 @@ void SettingsWindow::buildUi() {
     auto* candidateLayout = new QVBoxLayout(candidatePage);
     candidateLayout->setContentsMargins(10, 12, 10, 10);
     candidateLayout->setSpacing(10);
+    auto* candidateSearchLayout = new QHBoxLayout;
+    candidateSearchLayout->setSpacing(10);
+    candidateSearchLayout->addWidget(candidateSearchEdit_, 1);
+    candidateSearchLayout->addWidget(candidateSearchCountLabel_, 0);
+    candidateLayout->addLayout(candidateSearchLayout);
     candidateLayout->addWidget(table_, 1);
     candidateLayout->addLayout(primaryActions);
 
@@ -695,6 +1224,22 @@ void SettingsWindow::buildUi() {
     phraseLayout->setSpacing(10);
     phraseLayout->addWidget(phraseTable_, 1);
     phraseLayout->addLayout(phraseActions);
+
+    auto* continuationPage = new QWidget(this);
+    auto* continuationLayout = new QVBoxLayout(continuationPage);
+    continuationLayout->setContentsMargins(10, 12, 10, 10);
+    continuationLayout->setSpacing(10);
+    auto* continuationHint = new QLabel(
+        QStringLiteral(
+            "连续确认两个中文词后，这里会出现前词与接续词的关系。"
+            "“续写选中”只在候选栏里实际选择续写时增加；"
+            "删除关系不会修改单字词库或用户词组。"),
+        continuationPage);
+    continuationHint->setObjectName(QStringLiteral("hintLabel"));
+    continuationHint->setWordWrap(true);
+    continuationLayout->addWidget(continuationHint);
+    continuationLayout->addWidget(continuationTable_, 1);
+    continuationLayout->addLayout(continuationActions);
 
     auto* rulePage = new QWidget(this);
     auto* ruleLayout = new QVBoxLayout(rulePage);
@@ -714,6 +1259,7 @@ void SettingsWindow::buildUi() {
     auto* tabs = new QTabWidget(this);
     tabs->addTab(candidatePage, QStringLiteral("单字词库"));
     tabs->addTab(phrasePage, QStringLiteral("用户词组"));
+    tabs->addTab(continuationPage, QStringLiteral("连锁续写"));
     tabs->addTab(rulePage, QStringLiteral("输入改写"));
 
     auto* secondaryActions = new QHBoxLayout;
@@ -731,6 +1277,7 @@ void SettingsWindow::buildUi() {
     layout->addWidget(shortcut);
     layout->addSpacing(4);
     layout->addWidget(summaryLabel_);
+    layout->addLayout(completionOptions);
     layout->addWidget(tabs, 1);
     layout->addLayout(secondaryActions);
 
@@ -773,6 +1320,26 @@ void SettingsWindow::buildUi() {
         }
         QLabel#hintLabel {
             color: #6d7b74;
+        }
+        QLabel#candidateSearchCount {
+            color: #6d7b74;
+            min-width: 110px;
+        }
+        QCheckBox {
+            color: #44534b;
+            spacing: 8px;
+        }
+        QCheckBox::indicator {
+            width: 15px;
+            height: 15px;
+        }
+        QCheckBox::indicator:unchecked {
+            background: #fbfbf8;
+            border: 1px solid #9eaaa3;
+        }
+        QCheckBox::indicator:checked {
+            background: #1a6b58;
+            border: 1px solid #1a6b58;
         }
         QPushButton {
             background: #fbfbf8;
@@ -892,11 +1459,16 @@ void SettingsWindow::addCandidate() {
     if (dialog.exec() != QDialog::Accepted) {
         return;
     }
-    repository_->addCandidate(dialog.candidate());
+    const auto candidate = dialog.candidate();
+    repository_->addCandidate(candidate);
+    const int candidateIndex = repository_->candidates().size() - 1;
     emit dictionaryEdited();
+    if (candidateSearchEdit_ != nullptr) {
+        const QSignalBlocker blocker(candidateSearchEdit_);
+        candidateSearchEdit_->setText(candidate.text);
+    }
     refreshTable();
-    table_->selectRow(table_->rowCount() - 1);
-    table_->scrollToBottom();
+    selectCandidateIndex(candidateIndex);
 }
 
 void SettingsWindow::editSelectedCandidate() {
@@ -916,7 +1488,7 @@ void SettingsWindow::editSelectedCandidate() {
     repository_->updateCandidate(row, candidate);
     emit dictionaryEdited();
     refreshTable();
-    table_->selectRow(row);
+    selectCandidateIndex(row);
 }
 
 void SettingsWindow::deleteSelectedCandidate() {
@@ -949,7 +1521,75 @@ void SettingsWindow::changeSelectedPriority(int delta) {
     repository_->updateCandidate(row, candidate);
     emit dictionaryEdited();
     refreshTable();
-    table_->selectRow(row);
+    selectCandidateIndex(row);
+}
+
+void SettingsWindow::adjustSelectedCandidateUsage() {
+    const int row = selectedRow();
+    if (preferences_ == nullptr || inputRoutes_ == nullptr ||
+        repository_ == nullptr || row < 0 ||
+        row >= repository_->candidates().size()) {
+        return;
+    }
+
+    const auto candidate = repository_->candidates().at(row);
+    const auto& stats =
+        preferences_->statsFor(candidate.text, candidate.pinyin);
+    QVector<UsageAdjustmentDialog::RouteEntry> routes;
+    for (auto iterator = inputRoutes_->allStats().cbegin();
+         iterator != inputRoutes_->allStats().cend(); ++iterator) {
+        const auto& route = iterator.value();
+        if (route.text.trimmed() != candidate.text.trimmed() ||
+            normalizedSearchText(route.pinyin) !=
+                normalizedSearchText(candidate.pinyin)) {
+            continue;
+        }
+        UsageAdjustmentDialog::RouteEntry entry;
+        entry.key = iterator.key();
+        entry.rawInput = route.rawInput;
+        entry.selectionCount = route.selectionCount;
+        entry.selectionCountOffset = route.selectionCountOffset;
+        routes.append(entry);
+    }
+    std::stable_sort(
+        routes.begin(), routes.end(),
+        [](const auto& left, const auto& right) {
+            if (left.rawInput != right.rawInput) {
+                return left.rawInput < right.rawInput;
+            }
+            return left.key < right.key;
+        });
+
+    UsageAdjustmentDialog dialog(
+        this, candidate.text, candidate.pinyin, stats.selectionCount,
+        stats.selectionCountOffset, routes);
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    bool changed = false;
+    const int globalOffset = dialog.globalSelectionCountOffset();
+    if (globalOffset != stats.selectionCountOffset &&
+        preferences_->setSelectionCountOffset(
+            candidate.text, candidate.pinyin, globalOffset)) {
+        changed = true;
+    }
+
+    const auto routeOffsets = dialog.routeSelectionCountOffsets();
+    for (const auto& route : routes) {
+        const int offset = routeOffsets.value(route.key, route.selectionCountOffset);
+        if (offset != route.selectionCountOffset &&
+            inputRoutes_->setSelectionCountOffset(route.key, offset)) {
+            changed = true;
+        }
+    }
+    if (!changed) {
+        return;
+    }
+
+    emit usageStatsEdited();
+    refreshTable();
+    selectCandidateIndex(row);
 }
 
 void SettingsWindow::deleteSelectedPhrase() {
@@ -979,11 +1619,121 @@ void SettingsWindow::changeSelectedPhrasePriority(int delta) {
         row >= userPhrases_->phrases().size()) {
         return;
     }
-    auto& phrase = userPhrases_->phrases()[row];
-    phrase.basePriority = std::clamp(phrase.basePriority + delta, 0, 1000);
+    const int priority =
+        std::clamp(userPhrases_->phrases().at(row).basePriority + delta,
+                   0, 1000);
+    if (!userPhrases_->setBasePriority(row, priority)) {
+        return;
+    }
     emit phrasesEdited();
     refreshPhrases();
     phraseTable_->selectRow(row);
+}
+
+void SettingsWindow::adjustSelectedPhraseUsage() {
+    const int row = selectedPhraseRow();
+    if (userPhrases_ == nullptr || inputRoutes_ == nullptr || row < 0 ||
+        row >= userPhrases_->phrases().size()) {
+        return;
+    }
+
+    const auto phrase = userPhrases_->phrases().at(row);
+    QVector<UsageAdjustmentDialog::RouteEntry> routes;
+    for (auto iterator = inputRoutes_->allStats().cbegin();
+         iterator != inputRoutes_->allStats().cend(); ++iterator) {
+        const auto& route = iterator.value();
+        if (route.text.trimmed() != phrase.text.trimmed() ||
+            normalizedSearchText(route.pinyin) !=
+                normalizedSearchText(phrase.pinyin)) {
+            continue;
+        }
+        UsageAdjustmentDialog::RouteEntry entry;
+        entry.key = iterator.key();
+        entry.rawInput = route.rawInput;
+        entry.selectionCount = route.selectionCount;
+        entry.selectionCountOffset = route.selectionCountOffset;
+        routes.append(entry);
+    }
+    std::stable_sort(
+        routes.begin(), routes.end(),
+        [](const auto& left, const auto& right) {
+            if (left.rawInput != right.rawInput) {
+                return left.rawInput < right.rawInput;
+            }
+            return left.key < right.key;
+        });
+
+    UsageAdjustmentDialog dialog(
+        this, phrase.text, phrase.pinyin, phrase.selectionCount,
+        phrase.selectionCountOffset, routes);
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    bool changed = false;
+    const int globalOffset = dialog.globalSelectionCountOffset();
+    if (globalOffset != phrase.selectionCountOffset &&
+        userPhrases_->setSelectionCountOffset(
+            phrase.text, phrase.pinyin, globalOffset)) {
+        changed = true;
+    }
+
+    const auto routeOffsets = dialog.routeSelectionCountOffsets();
+    for (const auto& route : routes) {
+        const int offset = routeOffsets.value(route.key, route.selectionCountOffset);
+        if (offset != route.selectionCountOffset &&
+            inputRoutes_->setSelectionCountOffset(route.key, offset)) {
+            changed = true;
+        }
+    }
+    if (!changed) {
+        return;
+    }
+
+    emit usageStatsEdited();
+    refreshPhrases();
+    phraseTable_->selectRow(row);
+}
+
+void SettingsWindow::deleteSelectedContinuation() {
+    const int row = selectedContinuationRow();
+    if (continuations_ == nullptr || row < 0) {
+        return;
+    }
+    const auto pairs = continuations_->allPairs();
+    if (row >= pairs.size()) {
+        return;
+    }
+
+    const auto pair = pairs.at(row);
+    const auto answer = QMessageBox::question(
+        this, QStringLiteral("删除连锁续写关系"),
+        QStringLiteral("确定删除“%1 → %2”吗？")
+            .arg(pair.fromText, pair.toText));
+    if (answer != QMessageBox::Yes) {
+        return;
+    }
+
+    if (continuations_->removePair(pair.fromText, pair.toText)) {
+        emit continuationsEdited();
+    }
+}
+
+void SettingsWindow::clearContinuations() {
+    if (continuations_ == nullptr || continuations_->pairCount() == 0) {
+        return;
+    }
+    const auto answer = QMessageBox::question(
+        this, QStringLiteral("清空连锁续写"),
+        QStringLiteral("确定删除全部 %1 对连锁续写关系吗？")
+            .arg(continuations_->pairCount()));
+    if (answer != QMessageBox::Yes) {
+        return;
+    }
+
+    if (continuations_->clearPairs() > 0) {
+        emit continuationsEdited();
+    }
 }
 
 void SettingsWindow::addInputRule() {
@@ -1076,11 +1826,23 @@ void SettingsWindow::moveSelectedInputRule(int offset) {
 }
 
 int SettingsWindow::selectedRow() const {
-    return table_ != nullptr ? table_->currentRow() : -1;
+    if (table_ == nullptr || candidateIndicesByRow_.isEmpty()) {
+        return -1;
+    }
+    const int row = table_->currentRow();
+    return row >= 0 && row < candidateIndicesByRow_.size()
+               ? candidateIndicesByRow_.at(row)
+               : -1;
 }
 
 int SettingsWindow::selectedPhraseRow() const {
     return phraseTable_ != nullptr ? phraseTable_->currentRow() : -1;
+}
+
+int SettingsWindow::selectedContinuationRow() const {
+    return continuationTable_ != nullptr
+               ? continuationTable_->currentRow()
+               : -1;
 }
 
 int SettingsWindow::selectedRuleRow() const {

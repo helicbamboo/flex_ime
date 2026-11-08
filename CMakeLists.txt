@@ -16,6 +16,8 @@ qt_standard_project_setup()
 add_library(private_ime_core STATIC
     src/core/CandidateRepository.cpp
     src/core/CandidateRepository.h
+    src/core/ContinuationStore.cpp
+    src/core/ContinuationStore.h
     src/core/InputModes.h
     src/core/InputRuleStore.cpp
     src/core/InputRuleStore.h
@@ -41,6 +43,8 @@ qt_add_executable(PrivateIme WIN32
     src/platform/CaretLocator.h
     src/platform/KeyboardCapture.cpp
     src/platform/KeyboardCapture.h
+    src/platform/MouseCapture.cpp
+    src/platform/MouseCapture.h
     src/platform/TextInjector.cpp
     src/platform/TextInjector.h
     src/ui/CandidateWindow.cpp
@@ -80,12 +84,11 @@ set_target_properties(PrivateIme PROPERTIES
 )
 
 add_custom_command(TARGET PrivateIme POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory
-        "$<TARGET_FILE_DIR:PrivateIme>/data"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/candidates.json"
-        "$<TARGET_FILE_DIR:PrivateIme>/data/candidates.json"
-    COMMENT "Copying candidate dictionary while preserving user data"
+    COMMAND ${CMAKE_COMMAND}
+        "-DSOURCE_FILE=${CMAKE_CURRENT_SOURCE_DIR}/data/candidates.json"
+        "-DDEST_FILE=$<TARGET_FILE_DIR:PrivateIme>/data/candidates.json"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ensure-runtime-data.cmake"
+    COMMENT "Initializing candidate dictionary without overwriting user data"
 )
 
 enable_testing()

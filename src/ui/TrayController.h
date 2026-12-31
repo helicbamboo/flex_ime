@@ -18,7 +18,7 @@ public:
 
     void show();
     void setActive(bool active);
-    void setInputMode(bool chineseMode);
+    void setLanguageState(const InputLanguageState& languageState);
     void setPunctuationMode(PunctuationMode punctuationMode);
     void showMessage(const QString& title, const QString& message);
     static QIcon applicationIcon();
@@ -34,7 +34,7 @@ private:
     QSystemTrayIcon* trayIcon_ = nullptr;
     QAction* toggleAction_ = nullptr;
     bool active_ = false;
-    bool chineseMode_ = true;
+    InputLanguageState languageState_;
     PunctuationMode punctuationMode_ = PunctuationMode::FollowLanguage;
 };
 

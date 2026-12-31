@@ -2,12 +2,15 @@
 
 #include "core/CandidateRepository.h"
 #include "core/ContinuationStore.h"
+#include "core/CustomLanguageStore.h"
 #include "core/InputModes.h"
 #include "core/InputRuleStore.h"
 #include "core/InputRouteStore.h"
+#include "core/PunctuationRuleStore.h"
 #include "core/RankingEngine.h"
 #include "core/UserPhraseStore.h"
 #include "core/UserPreferenceStore.h"
+#include "platform/FocusCapture.h"
 #include "platform/KeyboardCapture.h"
 #include "platform/MouseCapture.h"
 #include "ui/CandidateWindow.h"
@@ -52,8 +55,12 @@ private:
 
     bool handleKey(const KeyStroke& stroke);
     void resetShiftTap();
-    QString takeChineseQuote(bool doubleQuote);
-    void setChineseMode(bool chineseMode);
+    QString takeChineseQuote(const PunctuationConversionRule& rule);
+    void cycleLanguageMode();
+    void setCustomLanguage(const QString& groupId);
+    void setLanguageState(const InputLanguageState& languageState);
+    bool handleCustomLanguageKey(const KeyStroke& stroke);
+    void clearCustomLanguageBuffer();
     void setPunctuationMode(PunctuationMode punctuationMode);
     bool effectiveChinesePunctuation() const;
     void refreshMatches();
@@ -68,6 +75,7 @@ private:
     void finishStagedComposition(const QString& completionSuffix = {});
     bool commitSuffixSuggestion(int index);
     bool undoLastStagedSelection();
+    bool restoreStagedSelectionsToRaw();
     void recordCompletedSession(const QString& text,
                                 const QString& pinyin,
                                 qint64 completedAtMs,
@@ -86,6 +94,8 @@ private:
     void saveDictionary();
     void saveUserPhrases();
     void saveInputRules();
+    void saveCustomLanguages();
+    void savePunctuationRules();
     void saveUsageStats();
     void saveContinuations();
     void openDataDirectory();
@@ -96,9 +106,12 @@ private:
     UserPreferenceStore preferences_;
     UserPhraseStore userPhrases_;
     ContinuationStore continuations_;
+    CustomLanguageStore customLanguages_;
     InputRuleStore inputRules_;
     InputRouteStore inputRoutes_;
+    PunctuationRuleStore punctuationRules_;
     RankingEngine ranking_;
+    FocusCapture focusCapture_;
     KeyboardCapture keyboardCapture_;
     MouseCapture mouseCapture_;
     CandidateWindow candidateWindow_;
@@ -117,6 +130,7 @@ private:
     QStringList sessionTextParts_;
     QStringList sessionPinyinParts_;
     QStringList sessionConsumedParts_;
+    QString customLanguageBuffer_;
     QVector<CandidateKind> sessionCandidateKinds_;
     std::uintptr_t composeTargetWindow_ = 0;
     std::uintptr_t suffixTargetWindow_ = 0;
@@ -130,7 +144,7 @@ private:
     int suffixPage_ = 0;
     qint64 lastConfirmedWordAtMs_ = 0;
     bool active_ = false;
-    bool chineseMode_ = true;
+    InputLanguageState languageState_;
     PunctuationMode punctuationMode_ = PunctuationMode::FollowLanguage;
     bool phraseCompletionEnabled_ = true;
     bool suffixSuggestionsEnabled_ = true;
@@ -146,6 +160,7 @@ private:
     bool shiftTapPending_ = false;
     bool shiftTapCancelled_ = false;
     std::uint32_t shiftTapKey_ = 0;
+    std::uintptr_t customLanguageTargetWindow_ = 0;
 };
 
 }  // namespace private_ime

@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace private_ime {
 
@@ -27,6 +28,7 @@ namespace {
 constexpr int kPageSize = 8;
 constexpr int kSuffixPageSize = 8;
 constexpr int kMaxRawLength = 64;
+constexpr int kMaxCustomLanguageBufferLength = 64;
 constexpr qint64 kContinuationChainTimeoutMs = 120000;
 constexpr int kLearningSaveDelayMs = 600;
 
@@ -43,6 +45,58 @@ bool isNumberKey(std::uint32_t virtualKey) {
     return virtualKey >= '1' && virtualKey <= '8';
 }
 
+bool isTextInputKey(std::uint32_t virtualKey) {
+    if (isShiftKey(virtualKey) || virtualKey == VK_CONTROL ||
+        virtualKey == VK_LCONTROL || virtualKey == VK_RCONTROL ||
+        virtualKey == VK_MENU || virtualKey == VK_LMENU ||
+        virtualKey == VK_RMENU || virtualKey == VK_LWIN ||
+        virtualKey == VK_RWIN || virtualKey == VK_CAPITAL ||
+        virtualKey == VK_BACK || virtualKey == VK_TAB ||
+        virtualKey == VK_RETURN || virtualKey == VK_ESCAPE ||
+        virtualKey == VK_LEFT || virtualKey == VK_RIGHT ||
+        virtualKey == VK_UP || virtualKey == VK_DOWN ||
+        virtualKey == VK_PRIOR || virtualKey == VK_NEXT ||
+        virtualKey == VK_HOME || virtualKey == VK_END ||
+        virtualKey == VK_INSERT || virtualKey == VK_DELETE) {
+        return false;
+    }
+    return virtualKey < VK_F1 || virtualKey > VK_F24;
+}
+
+QString textForStroke(const KeyStroke& stroke) {
+    if (!stroke.keyDown || stroke.controlDown || stroke.altDown ||
+        stroke.windowsDown || !isTextInputKey(stroke.virtualKey)) {
+        return {};
+    }
+
+    BYTE keyboardState[256] = {};
+    if (!GetKeyboardState(keyboardState)) {
+        return {};
+    }
+    keyboardState[VK_SHIFT] = stroke.shiftDown ? 0x80 : 0;
+    keyboardState[VK_LSHIFT] =
+        stroke.virtualKey == VK_LSHIFT && stroke.shiftDown ? 0x80 : 0;
+    keyboardState[VK_RSHIFT] =
+        stroke.virtualKey == VK_RSHIFT && stroke.shiftDown ? 0x80 : 0;
+
+    wchar_t buffer[8] = {};
+    const int length = ToUnicodeEx(
+        stroke.virtualKey, stroke.scanCode, keyboardState, buffer,
+        static_cast<int>(std::size(buffer)), 0, GetKeyboardLayout(0));
+    if (length <= 0) {
+        return {};
+    }
+
+    const auto text = QString::fromWCharArray(buffer, length);
+    for (const QChar character : text) {
+        if (character.category() == QChar::Other_Control ||
+            character.category() == QChar::Other_Format) {
+            return {};
+        }
+    }
+    return text;
+}
+
 PunctuationMode nextPunctuationMode(PunctuationMode mode) {
     switch (mode) {
     case PunctuationMode::FollowLanguage:
@@ -55,58 +109,17 @@ PunctuationMode nextPunctuationMode(PunctuationMode mode) {
     return PunctuationMode::FollowLanguage;
 }
 
-QString chinesePunctuationFor(const KeyStroke& stroke) {
-    if (stroke.shiftDown) {
-        switch (stroke.virtualKey) {
-        case '1':
-            return QStringLiteral("！");
-        case '2':
-            return QStringLiteral("＠");
-        case '3':
-            return QStringLiteral("＃");
-        case '4':
-            return QStringLiteral("￥");
-        case '5':
-            return QStringLiteral("％");
-        case '6':
-            return QStringLiteral("……");
-        case '7':
-            return QStringLiteral("＆");
-        case '8':
-            return QStringLiteral("＊");
-        case '9':
-            return QStringLiteral("（");
-        case '0':
-            return QStringLiteral("）");
-        default:
-            break;
-        }
-    }
-
-    switch (stroke.virtualKey) {
-    case VK_OEM_COMMA:
-        return stroke.shiftDown ? QStringLiteral("《") : QStringLiteral("，");
-    case VK_OEM_PERIOD:
-        return stroke.shiftDown ? QStringLiteral("》") : QStringLiteral("。");
-    case VK_OEM_1:
-        return stroke.shiftDown ? QStringLiteral("：") : QStringLiteral("；");
-    case VK_OEM_2:
-        return stroke.shiftDown ? QStringLiteral("？") : QStringLiteral("、");
-    case VK_OEM_3:
-        return stroke.shiftDown ? QStringLiteral("～") : QStringLiteral("·");
-    case VK_OEM_4:
-        return stroke.shiftDown ? QStringLiteral("「") : QStringLiteral("【");
-    case VK_OEM_5:
-        return stroke.shiftDown ? QStringLiteral("｜") : QStringLiteral("、");
-    case VK_OEM_6:
-        return stroke.shiftDown ? QStringLiteral("」") : QStringLiteral("】");
-    case VK_OEM_PLUS:
-        return stroke.shiftDown ? QStringLiteral("＋") : QStringLiteral("＝");
-    case VK_OEM_MINUS:
-        return stroke.shiftDown ? QStringLiteral("—") : QStringLiteral("－");
-    default:
-        return {};
-    }
+const PunctuationConversionRule* builtInChinesePunctuationRule(
+    std::uint32_t virtualKey, bool shiftDown) {
+    static const auto rules = PunctuationRuleStore::defaultRules();
+    const auto iterator = std::find_if(
+        rules.cbegin(), rules.cend(),
+        [virtualKey, shiftDown](
+            const PunctuationConversionRule& rule) {
+            return rule.virtualKey == virtualKey &&
+                   rule.shiftDown == shiftDown;
+        });
+    return iterator == rules.cend() ? nullptr : &*iterator;
 }
 
 }  // namespace
@@ -195,6 +208,37 @@ bool AppController::initialize(bool openSettingsOnStart, bool startActive) {
                 .arg(inputRules_.lastError()));
     }
 
+    const auto customLanguagePath =
+        QDir(dataPath).filePath(QStringLiteral("custom-languages.json"));
+    if (!customLanguages_.load(customLanguagePath)) {
+        QMessageBox::warning(
+            nullptr, QStringLiteral("自定义语言组损坏"),
+            QStringLiteral("无法读取自定义语言组，将使用空列表继续运行：%1")
+                .arg(customLanguages_.lastError()));
+    }
+
+    if (!punctuationRules_.load()) {
+        QMessageBox::warning(
+            nullptr, QStringLiteral("标点转换设置损坏"),
+            QStringLiteral("无法读取标点转换设置，将使用默认规则继续运行：%1")
+                .arg(punctuationRules_.lastError()));
+    }
+
+    const auto savedLanguageKind = QSettings().value(
+        QStringLiteral("language/kind"),
+        QStringLiteral("chinese")).toString();
+    if (savedLanguageKind == QStringLiteral("english")) {
+        languageState_.kind = InputLanguageKind::English;
+    } else if (savedLanguageKind == QStringLiteral("custom")) {
+        const auto savedGroupId = QSettings().value(
+            QStringLiteral("language/customGroupId")).toString();
+        if (const auto* group = customLanguages_.groupById(savedGroupId)) {
+            languageState_.kind = InputLanguageKind::Custom;
+            languageState_.customGroupId = group->id;
+            languageState_.customGroupName = group->name;
+        }
+    }
+
     candidateWindow_.hide();
     phraseCompletionEnabled_ = QSettings().value(
         QStringLiteral("ranking/phraseCompletionEnabled"), true).toBool();
@@ -202,18 +246,28 @@ bool AppController::initialize(bool openSettingsOnStart, bool startActive) {
         QStringLiteral("ranking/suffixSuggestionsEnabled"), true).toBool();
     continuationSuggestionsEnabled_ = QSettings().value(
         QStringLiteral("ranking/continuationSuggestionsEnabled"), true).toBool();
+    const double trailingInputPenaltyPerCharacter = std::clamp(
+        QSettings().value(
+            QStringLiteral("ranking/trailingInputPenaltyPerCharacter"),
+            50.0).toDouble(),
+        0.0, 1000.0);
+    ranking_.setTrailingInputPenaltyPerCharacter(
+        trailingInputPenaltyPerCharacter);
     settingsWindow_.setDataSources(
         &repository_, &preferences_, &userPhrases_, &inputRules_,
-        &inputRoutes_, &continuations_);
+        &inputRoutes_, &continuations_, &customLanguages_,
+        &punctuationRules_);
     settingsWindow_.setWindowIcon(TrayController::applicationIcon());
     settingsWindow_.setActive(false);
-    settingsWindow_.setInputMode(chineseMode_);
+    settingsWindow_.setLanguageState(languageState_);
     settingsWindow_.setPunctuationMode(punctuationMode_);
     settingsWindow_.setPhraseCompletionEnabled(phraseCompletionEnabled_);
     settingsWindow_.setSuffixSuggestionsEnabled(
         suffixSuggestionsEnabled_);
     settingsWindow_.setContinuationSuggestionsEnabled(
         continuationSuggestionsEnabled_);
+    settingsWindow_.setTrailingInputPenaltyPerCharacter(
+        trailingInputPenaltyPerCharacter);
 
     connect(&settingsWindow_, &SettingsWindow::activeToggleRequested,
             this, &AppController::setActive);
@@ -223,6 +277,12 @@ bool AppController::initialize(bool openSettingsOnStart, bool startActive) {
             this, &AppController::saveUserPhrases);
     connect(&settingsWindow_, &SettingsWindow::rulesEdited,
             this, &AppController::saveInputRules);
+    connect(&settingsWindow_, &SettingsWindow::customLanguagesChanged,
+            this, &AppController::saveCustomLanguages);
+    connect(&settingsWindow_, &SettingsWindow::punctuationRulesEdited,
+            this, &AppController::savePunctuationRules);
+    connect(&settingsWindow_, &SettingsWindow::customLanguageActivated,
+            this, &AppController::setCustomLanguage);
     connect(&settingsWindow_, &SettingsWindow::usageStatsEdited,
             this, &AppController::saveUsageStats);
     connect(&settingsWindow_, &SettingsWindow::continuationsEdited,
@@ -277,6 +337,20 @@ bool AppController::initialize(bool openSettingsOnStart, bool startActive) {
                         lastConfirmedWord_, lastConfirmedWordWindow_);
                 }
             });
+    connect(&settingsWindow_,
+            &SettingsWindow::trailingInputPenaltyPerCharacterChanged, this,
+            [this](double value) {
+                value = std::clamp(value, 0.0, 1000.0);
+                ranking_.setTrailingInputPenaltyPerCharacter(value);
+                QSettings().setValue(
+                    QStringLiteral(
+                        "ranking/trailingInputPenaltyPerCharacter"),
+                    value);
+                if (!rawInput_.isEmpty()) {
+                    refreshMatches();
+                }
+                scheduleUiRefresh();
+            });
     connect(&settingsWindow_, &SettingsWindow::reloadRequested,
             this, &AppController::reloadDictionary);
     connect(&settingsWindow_, &SettingsWindow::openDataRequested,
@@ -297,8 +371,8 @@ bool AppController::initialize(bool openSettingsOnStart, bool startActive) {
     connect(&inputToolbarWindow_, &InputToolbarWindow::activeToggleRequested,
             this, [this] { setActive(!active_); });
     connect(&inputToolbarWindow_,
-            &InputToolbarWindow::chineseModeToggleRequested, this,
-            [this] { setChineseMode(!chineseMode_); });
+            &InputToolbarWindow::languageModeToggleRequested, this,
+            &AppController::cycleLanguageMode);
     connect(&inputToolbarWindow_,
             &InputToolbarWindow::punctuationModeToggleRequested, this,
             [this] {
@@ -314,6 +388,32 @@ bool AppController::initialize(bool openSettingsOnStart, bool startActive) {
     connect(&trayController_, &TrayController::quitRequested,
             qApp, &QCoreApplication::quit);
 
+    if (!focusCapture_.start([this](std::uintptr_t focusedWindow) {
+            QMetaObject::invokeMethod(
+                this,
+                [this, focusedWindow] {
+                    if (!active_ || !IsWindow(
+                                          reinterpret_cast<HWND>(
+                                              focusedWindow))) {
+                        return;
+                    }
+                    clearCustomLanguageBuffer();
+                    const auto focused =
+                        reinterpret_cast<HWND>(focusedWindow);
+                    const auto root = GetAncestor(focused, GA_ROOT);
+                    if (root == nullptr ||
+                        root != GetForegroundWindow()) {
+                        return;
+                    }
+                    inputToolbarWindow_.ensureTopmost();
+                },
+                Qt::QueuedConnection);
+        })) {
+        trayController_.showMessage(
+            QStringLiteral("悬浮栏置顶辅助未启用"),
+            QStringLiteral("无法监听目标输入框的焦点变化。"));
+    }
+
     if (!keyboardCapture_.start(
             [this](const KeyStroke& stroke) { return handleKey(stroke); })) {
         QMessageBox::critical(
@@ -325,10 +425,14 @@ bool AppController::initialize(bool openSettingsOnStart, bool startActive) {
             QMetaObject::invokeMethod(
                 this,
                 [this] {
-                    if (suffixSuggestions_.isEmpty() &&
-                        lastConfirmedWord_.isEmpty()) {
+                    const bool hasTransientState =
+                        !suffixSuggestions_.isEmpty() ||
+                        !lastConfirmedWord_.isEmpty() ||
+                        !customLanguageBuffer_.isEmpty();
+                    if (!hasTransientState) {
                         return;
                     }
+                    clearCustomLanguageBuffer();
                     breakContinuationChain();
                     if (!suffixSuggestions_.isEmpty()) {
                         clearSuffixSuggestions();
@@ -344,10 +448,10 @@ bool AppController::initialize(bool openSettingsOnStart, bool startActive) {
 
     trayController_.show();
     trayController_.setActive(false);
-    trayController_.setInputMode(chineseMode_);
+    trayController_.setLanguageState(languageState_);
     trayController_.setPunctuationMode(punctuationMode_);
     inputToolbarWindow_.setState(
-        active_, chineseMode_, punctuationMode_);
+        active_, languageState_, punctuationMode_);
     inputToolbarWindow_.showPersistent();
     applyExternalState();
 
@@ -369,6 +473,7 @@ void AppController::setActive(bool active) {
     resetShiftTap();
     breakContinuationChain();
     clearSuffixSuggestions();
+    clearCustomLanguageBuffer();
     clearComposition();
     scheduleUiRefresh();
     QTimer::singleShot(0, this, &AppController::applyExternalState);
@@ -377,6 +482,7 @@ void AppController::setActive(bool active) {
 void AppController::showSettings() {
     breakContinuationChain();
     clearSuffixSuggestions();
+    clearCustomLanguageBuffer();
     if (settingsWindow_.windowState() & Qt::WindowMinimized) {
         settingsWindow_.setWindowState(
             settingsWindow_.windowState() & ~Qt::WindowMinimized);
@@ -446,7 +552,7 @@ bool AppController::handleKey(const KeyStroke& stroke) {
             stroke.virtualKey == shiftTapKey_;
         resetShiftTap();
         if (shouldToggle) {
-            setChineseMode(!chineseMode_);
+            cycleLanguageMode();
         }
         return false;
     }
@@ -473,14 +579,14 @@ bool AppController::handleKey(const KeyStroke& stroke) {
         return false;
     }
 
-    const auto foregroundWindow =
+    const auto targetWindow =
         reinterpret_cast<std::uintptr_t>(GetForegroundWindow());
     if (!lastConfirmedWord_.isEmpty() && lastConfirmedWordWindow_ != 0 &&
-        foregroundWindow != lastConfirmedWordWindow_) {
+        targetWindow != lastConfirmedWordWindow_) {
         breakContinuationChain();
     }
     if (!suffixSuggestions_.isEmpty() &&
-        foregroundWindow != suffixTargetWindow_) {
+        targetWindow != suffixTargetWindow_) {
         breakContinuationChain();
         clearSuffixSuggestions();
     }
@@ -567,11 +673,23 @@ bool AppController::handleKey(const KeyStroke& stroke) {
         clearSuffixSuggestions();
     }
 
+    if (languageState_.isCustom()) {
+        return handleCustomLanguageKey(stroke);
+    }
+
     QString punctuation;
     if (effectiveChinesePunctuation()) {
-        punctuation = stroke.virtualKey == VK_OEM_7
-                          ? takeChineseQuote(stroke.shiftDown)
-                          : chinesePunctuationFor(stroke);
+        const auto* rule =
+            punctuationMode_ == PunctuationMode::FollowLanguage
+                ? punctuationRules_.ruleFor(
+                      stroke.virtualKey, stroke.shiftDown)
+                : builtInChinesePunctuationRule(
+                      stroke.virtualKey, stroke.shiftDown);
+        if (rule != nullptr && rule->enabled) {
+            punctuation = stroke.virtualKey == VK_OEM_7
+                              ? takeChineseQuote(*rule)
+                              : rule->primaryOutput;
+        }
     }
     if (!punctuation.isEmpty()) {
         if (rawInput_.isEmpty()) {
@@ -596,7 +714,7 @@ bool AppController::handleKey(const KeyStroke& stroke) {
         return true;
     }
 
-    if (!chineseMode_) {
+    if (!languageState_.isChinese()) {
         return false;
     }
 
@@ -717,7 +835,14 @@ bool AppController::handleKey(const KeyStroke& stroke) {
         }
         return true;
     }
-    if (stroke.virtualKey == VK_UP || stroke.virtualKey == VK_DOWN) {
+    if (stroke.virtualKey == VK_UP) {
+        if (restoreStagedSelectionsToRaw()) {
+            refreshMatches();
+            scheduleUiRefresh();
+        }
+        return true;
+    }
+    if (stroke.virtualKey == VK_DOWN) {
         return true;
     }
 
@@ -764,45 +889,144 @@ void AppController::resetShiftTap() {
     shiftTapKey_ = 0;
 }
 
-QString AppController::takeChineseQuote(bool doubleQuote) {
+QString AppController::takeChineseQuote(
+    const PunctuationConversionRule& rule) {
+    if (rule.primaryOutput.isEmpty()) {
+        return {};
+    }
+
     const auto targetWindow =
         reinterpret_cast<std::uintptr_t>(GetForegroundWindow());
     auto& state = quoteStates_[targetWindow];
-    bool& nextIsOpening =
-        doubleQuote ? state.nextDoubleQuoteIsOpening
-                    : state.nextSingleQuoteIsOpening;
+    const bool doubleQuote = rule.virtualKey == VK_OEM_7 &&
+                             rule.shiftDown;
+    bool& nextIsOpening = doubleQuote
+                              ? state.nextDoubleQuoteIsOpening
+                              : state.nextSingleQuoteIsOpening;
+    const auto& alternate = rule.alternateOutput.isEmpty()
+                                ? rule.primaryOutput
+                                : rule.alternateOutput;
     const auto quote =
-        doubleQuote ? (nextIsOpening ? QStringLiteral("“")
-                                     : QStringLiteral("”"))
-                    : (nextIsOpening ? QStringLiteral("‘")
-                                     : QStringLiteral("’"));
+        nextIsOpening ? rule.primaryOutput : alternate;
     nextIsOpening = !nextIsOpening;
     return quote;
 }
 
-void AppController::setChineseMode(bool chineseMode) {
-    if (chineseMode_ == chineseMode) {
+void AppController::cycleLanguageMode() {
+    const auto& groups = customLanguages_.groups();
+    const int totalModeCount = 2 + groups.size();
+    int currentIndex = 0;
+    if (languageState_.kind == InputLanguageKind::English) {
+        currentIndex = 1;
+    } else if (languageState_.isCustom()) {
+        const int groupIndex =
+            customLanguages_.indexOfGroup(languageState_.customGroupId);
+        currentIndex = groupIndex >= 0 ? groupIndex + 2 : 0;
+    }
+
+    for (int offset = 1; offset <= totalModeCount; ++offset) {
+        const int candidateIndex =
+            (currentIndex + offset) % totalModeCount;
+        if (candidateIndex == 0) {
+            InputLanguageState state;
+            setLanguageState(state);
+            return;
+        }
+        if (candidateIndex == 1) {
+            InputLanguageState state;
+            state.kind = InputLanguageKind::English;
+            setLanguageState(state);
+            return;
+        }
+
+        const auto& group = groups.at(candidateIndex - 2);
+        if (!group.includeInCycle) {
+            continue;
+        }
+        InputLanguageState state;
+        state.kind = InputLanguageKind::Custom;
+        state.customGroupId = group.id;
+        state.customGroupName = group.name;
+        setLanguageState(state);
+        return;
+    }
+}
+
+void AppController::setCustomLanguage(const QString& groupId) {
+    const auto* group = customLanguages_.groupById(groupId);
+    if (group == nullptr) {
+        return;
+    }
+
+    InputLanguageState state;
+    state.kind = InputLanguageKind::Custom;
+    state.customGroupId = group->id;
+    state.customGroupName = group->name;
+    setLanguageState(state);
+}
+
+void AppController::setLanguageState(
+    const InputLanguageState& languageState) {
+    const bool sameMode =
+        languageState_.kind == languageState.kind &&
+        languageState_.customGroupId == languageState.customGroupId;
+    if (sameMode) {
+        if (languageState_.customGroupName !=
+            languageState.customGroupName) {
+            languageState_.customGroupName =
+                languageState.customGroupName;
+            settingsWindow_.setLanguageState(languageState_);
+            trayController_.setLanguageState(languageState_);
+            inputToolbarWindow_.setState(
+                active_, languageState_, punctuationMode_);
+        }
         return;
     }
 
     breakContinuationChain();
     clearSuffixSuggestions();
+    clearCustomLanguageBuffer();
     QString pendingRawLetters;
     std::uintptr_t pendingTargetWindow = 0;
-    if (chineseMode_ && !chineseMode) {
+    if (languageState_.isChinese() &&
+        !languageState.isChinese()) {
         pendingRawLetters =
             sessionConsumedParts_.join(QString()) + rawInput_;
         pendingTargetWindow = composeTargetWindow_;
     }
 
-    chineseMode_ = chineseMode;
+    languageState_ = languageState;
     clearComposition();
     scheduleUiRefresh();
-    if (!initialized_) {
-        return;
+
+    QSettings settings;
+    switch (languageState_.kind) {
+    case InputLanguageKind::Chinese:
+        settings.setValue(QStringLiteral("language/kind"),
+                          QStringLiteral("chinese"));
+        settings.remove(QStringLiteral("language/customGroupId"));
+        break;
+    case InputLanguageKind::English:
+        settings.setValue(QStringLiteral("language/kind"),
+                          QStringLiteral("english"));
+        settings.remove(QStringLiteral("language/customGroupId"));
+        break;
+    case InputLanguageKind::Custom:
+        settings.setValue(QStringLiteral("language/kind"),
+                          QStringLiteral("custom"));
+        settings.setValue(QStringLiteral("language/customGroupId"),
+                          languageState_.customGroupId);
+        break;
     }
 
-    if (!pendingRawLetters.isEmpty()) {
+    settingsWindow_.setLanguageState(languageState_);
+    settingsWindow_.setPunctuationMode(punctuationMode_);
+    trayController_.setLanguageState(languageState_);
+    trayController_.setPunctuationMode(punctuationMode_);
+    inputToolbarWindow_.setState(
+        active_, languageState_, punctuationMode_);
+
+    if (initialized_ && !pendingRawLetters.isEmpty()) {
         const auto foreground =
             reinterpret_cast<std::uintptr_t>(GetForegroundWindow());
         if (pendingTargetWindow != 0 &&
@@ -816,13 +1040,85 @@ void AppController::setChineseMode(bool chineseMode) {
                 QStringLiteral("待输入字母没有上屏。"));
         }
     }
+}
 
-    settingsWindow_.setInputMode(chineseMode_);
-    settingsWindow_.setPunctuationMode(punctuationMode_);
-    trayController_.setInputMode(chineseMode_);
-    trayController_.setPunctuationMode(punctuationMode_);
-    inputToolbarWindow_.setState(
-        active_, chineseMode_, punctuationMode_);
+bool AppController::handleCustomLanguageKey(const KeyStroke& stroke) {
+    if (!active_ || !languageState_.isCustom()) {
+        clearCustomLanguageBuffer();
+        return false;
+    }
+    if (stroke.controlDown || stroke.altDown || stroke.windowsDown) {
+        clearCustomLanguageBuffer();
+        return false;
+    }
+
+    const auto foregroundWindow =
+        reinterpret_cast<std::uintptr_t>(GetForegroundWindow());
+    if (customLanguageTargetWindow_ != 0 &&
+        customLanguageTargetWindow_ != foregroundWindow) {
+        clearCustomLanguageBuffer();
+    }
+
+    if (stroke.virtualKey == VK_BACK) {
+        if (!customLanguageBuffer_.isEmpty()) {
+            customLanguageBuffer_.chop(1);
+        }
+        if (customLanguageBuffer_.isEmpty()) {
+            customLanguageTargetWindow_ = 0;
+        }
+        return false;
+    }
+
+    const auto text = textForStroke(stroke);
+    if (text.isEmpty()) {
+        clearCustomLanguageBuffer();
+        return false;
+    }
+
+    if (customLanguageBuffer_.isEmpty()) {
+        customLanguageTargetWindow_ = foregroundWindow;
+    }
+    customLanguageBuffer_.append(text);
+    if (customLanguageBuffer_.size() >
+        kMaxCustomLanguageBufferLength) {
+        customLanguageBuffer_.remove(
+            0, customLanguageBuffer_.size() -
+                   kMaxCustomLanguageBufferLength);
+    }
+
+    const auto* group =
+        customLanguages_.groupById(languageState_.customGroupId);
+    if (group == nullptr) {
+        clearCustomLanguageBuffer();
+        InputLanguageState chineseState;
+        setLanguageState(chineseState);
+        return false;
+    }
+
+    for (const auto& rule : group->rules) {
+        if (!rule.enabled ||
+            !customLanguageBuffer_.endsWith(rule.sequence)) {
+            continue;
+        }
+
+        const int previousCharacterCount =
+            std::max(0, static_cast<int>(rule.sequence.size() -
+                                         text.size()));
+        clearCustomLanguageBuffer();
+        if (!TextInjector::replaceText(previousCharacterCount,
+                                       rule.output)) {
+            trayController_.showMessage(
+                QStringLiteral("自定义语言替换失败"),
+                QStringLiteral("目标程序拒绝了模拟键盘输入。"));
+        }
+        return true;
+    }
+    return false;
+}
+
+void AppController::clearCustomLanguageBuffer() {
+    customLanguageBuffer_.clear();
+    customLanguageTargetWindow_ = 0;
 }
 
 void AppController::setPunctuationMode(PunctuationMode punctuationMode) {
@@ -834,14 +1130,17 @@ void AppController::setPunctuationMode(PunctuationMode punctuationMode) {
     settingsWindow_.setPunctuationMode(punctuationMode_);
     trayController_.setPunctuationMode(punctuationMode_);
     inputToolbarWindow_.setState(
-        active_, chineseMode_, punctuationMode_);
+        active_, languageState_, punctuationMode_);
     scheduleUiRefresh();
 }
 
 bool AppController::effectiveChinesePunctuation() const {
+    if (languageState_.isCustom()) {
+        return false;
+    }
     switch (punctuationMode_) {
     case PunctuationMode::FollowLanguage:
-        return chineseMode_;
+        return languageState_.isChinese();
     case PunctuationMode::Chinese:
         return true;
     case PunctuationMode::English:
@@ -1106,7 +1405,7 @@ void AppController::refreshCandidateWindow() {
     candidateWindow_.showCandidates(
         sessionText_, rawInput_, compositionCursor_, syllableBoundaryOffsets,
         segmentationCutoff, pageCandidates, selectedWithinPage,
-        page_, pageCount, chineseMode_, anchor);
+        page_, pageCount, languageState_.isChinese(), anchor);
 }
 
 void AppController::commitCurrentCandidate(
@@ -1348,6 +1647,22 @@ bool AppController::undoLastStagedSelection() {
     return true;
 }
 
+bool AppController::restoreStagedSelectionsToRaw() {
+    if (sessionConsumedParts_.isEmpty()) {
+        return false;
+    }
+
+    rawInput_ =
+        sessionConsumedParts_.join(QString()) + rawInput_;
+    sessionText_.clear();
+    sessionTextParts_.clear();
+    sessionPinyinParts_.clear();
+    sessionConsumedParts_.clear();
+    sessionCandidateKinds_.clear();
+    compositionCursor_ = static_cast<int>(rawInput_.size());
+    return true;
+}
+
 void AppController::recordCompletedSession(const QString& text,
                                            const QString& pinyin,
                                            qint64 completedAtMs,
@@ -1487,16 +1802,17 @@ void AppController::applyExternalState() {
         return;
     }
     settingsWindow_.setActive(active_);
-    settingsWindow_.setInputMode(chineseMode_);
+    settingsWindow_.setLanguageState(languageState_);
     settingsWindow_.setPunctuationMode(punctuationMode_);
     trayController_.setActive(active_);
-    trayController_.setInputMode(chineseMode_);
+    trayController_.setLanguageState(languageState_);
     trayController_.setPunctuationMode(punctuationMode_);
     inputToolbarWindow_.setState(
-        active_, chineseMode_, punctuationMode_);
+        active_, languageState_, punctuationMode_);
     if (!active_) {
         breakContinuationChain();
         clearSuffixSuggestions();
+        clearCustomLanguageBuffer();
         candidateWindow_.hideCandidate();
     }
 }
@@ -1524,6 +1840,23 @@ void AppController::reloadDictionary() {
         QMessageBox::warning(
             &settingsWindow_, QStringLiteral("重新加载连续词记录失败"),
             continuations_.lastError());
+    }
+    if (!customLanguages_.reload()) {
+        QMessageBox::warning(
+            &settingsWindow_, QStringLiteral("重新加载自定义语言组失败"),
+            customLanguages_.lastError());
+    }
+    if (languageState_.isCustom()) {
+        const auto* group =
+            customLanguages_.groupById(languageState_.customGroupId);
+        if (group == nullptr) {
+            InputLanguageState chineseState;
+            setLanguageState(chineseState);
+        } else if (group->name != languageState_.customGroupName) {
+            InputLanguageState updatedState = languageState_;
+            updatedState.customGroupName = group->name;
+            setLanguageState(updatedState);
+        }
     }
     breakContinuationChain();
     settingsWindow_.refreshTable();
@@ -1569,6 +1902,39 @@ void AppController::saveInputRules() {
     if (!rawInput_.isEmpty()) {
         refreshMatches();
         scheduleUiRefresh();
+    }
+}
+
+void AppController::saveCustomLanguages() {
+    if (!customLanguages_.save()) {
+        QMessageBox::warning(
+            &settingsWindow_,
+            QStringLiteral("自定义语言组保存失败"),
+            customLanguages_.lastError());
+    }
+
+    clearCustomLanguageBuffer();
+    if (!languageState_.isCustom()) {
+        return;
+    }
+    const auto* group =
+        customLanguages_.groupById(languageState_.customGroupId);
+    if (group == nullptr) {
+        InputLanguageState chineseState;
+        setLanguageState(chineseState);
+        return;
+    }
+    InputLanguageState updatedState = languageState_;
+    updatedState.customGroupName = group->name;
+    setLanguageState(updatedState);
+}
+
+void AppController::savePunctuationRules() {
+    if (!punctuationRules_.save()) {
+        QMessageBox::warning(
+            &settingsWindow_,
+            QStringLiteral("标点转换设置保存失败"),
+            punctuationRules_.lastError());
     }
 }
 
@@ -1626,12 +1992,15 @@ void AppController::shutdown() {
     shuttingDown_ = true;
     learningSaveTimer_.stop();
     breakContinuationChain();
+    focusCapture_.stop();
     keyboardCapture_.stop();
     mouseCapture_.stop();
     if (initialized_) {
         preferences_.save();
         userPhrases_.save();
         inputRules_.save();
+        customLanguages_.save();
+        punctuationRules_.save();
         inputRoutes_.save();
         continuations_.save();
     }

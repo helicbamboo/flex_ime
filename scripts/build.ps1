@@ -1,26 +1,28 @@
+param(
+    [string]$QtRoot,
+    [string]$MingwRoot,
+    [string]$CmakePath,
+    [string]$NinjaPath
+)
+
 $ErrorActionPreference = "Stop"
 
+. (Join-Path $PSScriptRoot "dependency-paths.ps1")
+
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$qtRoot = "D:\Qt\6.9.0\mingw_64"
-$mingwRoot = "C:\Tools\mingw64\bin"
+$qtRoot = Resolve-QtRoot -ExplicitRoot $QtRoot
+$mingwRoot = Resolve-MingwRoot -ExplicitRoot $MingwRoot -QtRoot $qtRoot
+$cmakeExe = Resolve-CMakePath -ExplicitPath $CmakePath -QtRoot $qtRoot -MingwRoot $mingwRoot
+$ninjaExe = Resolve-NinjaPath -ExplicitPath $NinjaPath -QtRoot $qtRoot -MingwRoot $mingwRoot
 $buildDirectory = Join-Path $projectRoot "build"
-$executablePath = Join-Path $buildDirectory "bin\PrivateIme.exe"
+$executablePath = Join-Path $buildDirectory "bin\FlexIme.exe"
 $sourcePath = $projectRoot
 
-if (-not (Test-Path $qtRoot)) {
-    throw "Qt not found at $qtRoot"
-}
 $deployTool = Join-Path $qtRoot "bin\windeployqt.exe"
-if (-not (Test-Path $deployTool)) {
-    throw "windeployqt not found at $deployTool"
-}
-if (-not (Test-Path (Join-Path $mingwRoot "g++.exe"))) {
-    throw "MinGW not found at $mingwRoot"
-}
 
 $containsNonAscii = $projectRoot.ToCharArray() | Where-Object { [int]$_ -gt 127 } | Select-Object -First 1
 if ($containsNonAscii) {
-    $probeName = ".private-ime-subst-$([Guid]::NewGuid().ToString('N'))"
+    $probeName = ".flex-ime-subst-$([Guid]::NewGuid().ToString('N'))"
     $probePath = Join-Path $projectRoot $probeName
     $mappedDrive = $null
 
@@ -28,7 +30,7 @@ if ($containsNonAscii) {
     try {
         foreach ($letter in [char[]]"PQRSTUVWXYZ") {
             $candidateDrive = "${letter}:"
-            if (Test-Path (Join-Path "$candidateDrive\" $probeName)) {
+            if (Test-Path "${candidateDrive}\$probeName") {
                 $mappedDrive = $candidateDrive
                 break
             }
@@ -61,32 +63,24 @@ if ($containsNonAscii) {
     Write-Host "Qt moc requires an ASCII build path; using $mappedDrive -> $projectRoot"
 }
 
-$env:PATH = "$(Join-Path $qtRoot 'bin');$mingwRoot;$env:PATH"
-$cmakeCommand = Get-Command cmake -ErrorAction SilentlyContinue
-if (-not $cmakeCommand) {
-    $cmakeCommand = Get-Command "D:\Qt\Tools\CMake_64\bin\cmake.exe" -ErrorAction Stop
-}
+$env:PATH = "$(Join-Path $qtRoot 'bin');$mingwRoot;$(Split-Path -Parent $ninjaExe);$env:PATH"
 
-$ninjaCommand = Get-Command ninja -ErrorAction SilentlyContinue
-if (-not $ninjaCommand) {
-    $ninjaCommand = Get-Command "C:\Tools\mingw64\bin\ninja.exe" -ErrorAction Stop
-}
-
-Write-Host "Configuring PrivateIme..."
-& $cmakeCommand.Source `
+Write-Host "Configuring FlexIme..."
+& $cmakeExe `
     -S $sourcePath `
     -B $buildDirectory `
     -G Ninja `
     -DCMAKE_BUILD_TYPE=Release `
+    "-DCMAKE_MAKE_PROGRAM=$ninjaExe" `
     -DCMAKE_CXX_COMPILER="$(Join-Path $mingwRoot 'g++.exe')" `
-    -DCMAKE_PREFIX_PATH=$qtRoot
+    "-DCMAKE_PREFIX_PATH=$qtRoot"
 
 if ($LASTEXITCODE -ne 0) {
     throw "CMake configuration failed."
 }
 
-Write-Host "Building PrivateIme..."
-& $cmakeCommand.Source --build $buildDirectory --parallel
+Write-Host "Building FlexIme..."
+& $cmakeExe --build $buildDirectory --parallel
 if ($LASTEXITCODE -ne 0) {
     throw "Build failed."
 }

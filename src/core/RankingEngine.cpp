@@ -19,7 +19,6 @@ constexpr double kRouteScorePerDoubling = 50.0;
 constexpr double kGlobalRecentScorePerUsage = 80.0;
 constexpr double kRouteRecentScorePerUsage = 120.0;
 constexpr double kCutAtInputEndBonus = 110.0;
-constexpr double kTrailingInputPenaltyPerCharacter = 30.0;
 constexpr double kConsumedCharacterBonus = 2.0;
 constexpr double kCompletedSyllableBonus = 24.0;
 constexpr double kCompleteCompositionBonus = 150.0;
@@ -84,7 +83,8 @@ struct MatchBiasDetails {
 };
 
 MatchBiasDetails matchBiasDetails(const RankedCandidate& candidate,
-                                 int inputLength) {
+                                 int inputLength,
+                                 double trailingInputPenaltyPerCharacter) {
     const bool consumesAll =
         candidate.consumedRawLength == inputLength;
     const bool completesEverySyllable =
@@ -99,7 +99,7 @@ MatchBiasDetails matchBiasDetails(const RankedCandidate& candidate,
         std::max(0, inputLength - candidate.consumedRawLength);
     details.trailingInputPenalty =
         -static_cast<double>(details.trailingInputLength) *
-        kTrailingInputPenaltyPerCharacter;
+        trailingInputPenaltyPerCharacter;
     details.completeCompositionBonus =
         !candidate.isCompletion && consumesAll && completesEverySyllable
             ? kCompleteCompositionBonus
@@ -146,7 +146,8 @@ MatchBiasDetails matchBiasDetails(const RankedCandidate& candidate,
     return details;
 }
 
-void populateRankingBreakdown(RankedCandidate& candidate, int inputLength) {
+void populateRankingBreakdown(RankedCandidate& candidate, int inputLength,
+                              double trailingInputPenaltyPerCharacter) {
     auto& breakdown = candidate.breakdown;
     breakdown.basePriority =
         static_cast<double>(candidate.definition.basePriority);
@@ -182,7 +183,8 @@ void populateRankingBreakdown(RankedCandidate& candidate, int inputLength) {
         breakdown.routeRecentScore + breakdown.routeSelectionScore +
         breakdown.globalRecentScore;
 
-    const auto match = matchBiasDetails(candidate, inputLength);
+    const auto match = matchBiasDetails(
+        candidate, inputLength, trailingInputPenaltyPerCharacter);
     breakdown.cutAtInputEndBonus = match.cutAtInputEndBonus;
     breakdown.trailingInputLength = match.trailingInputLength;
     breakdown.trailingInputPenalty = match.trailingInputPenalty;
@@ -568,6 +570,11 @@ RankingEngine::RankingEngine(CandidateRepository& repository,
                              UserPreferenceStore& preferences)
     : repository_(repository), preferences_(preferences) {}
 
+void RankingEngine::setTrailingInputPenaltyPerCharacter(double value) {
+    trailingInputPenaltyPerCharacter_ =
+        std::isfinite(value) ? std::clamp(value, 0.0, 1000.0) : 50.0;
+}
+
 QVector<RankedCandidate> RankingEngine::rank(const QString& rawInput, qint64 nowMs) const {
     const auto normalizedInput = normalize(rawInput);
     if (normalizedInput.isEmpty()) {
@@ -848,7 +855,8 @@ QVector<RankedCandidate> RankingEngine::rankComposition(
     }
 
     for (auto& match : uniqueMatches) {
-        populateRankingBreakdown(match, inputLength);
+        populateRankingBreakdown(
+            match, inputLength, trailingInputPenaltyPerCharacter_);
     }
 
     std::stable_sort(

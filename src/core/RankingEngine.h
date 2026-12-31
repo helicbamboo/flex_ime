@@ -16,6 +16,7 @@ class RankingEngine {
 public:
     RankingEngine(CandidateRepository& repository, UserPreferenceStore& preferences);
 
+    void setTrailingInputPenaltyPerCharacter(double value);
     QVector<RankedCandidate> rank(const QString& rawInput, qint64 nowMs) const;
     QVector<RankedCandidate> rankComposition(const QString& rawInput,
                                              const UserPhraseStore& phrases,
@@ -43,6 +44,7 @@ private:
 
     CandidateRepository& repository_;
     UserPreferenceStore& preferences_;
+    double trailingInputPenaltyPerCharacter_ = 50.0;
 };
 
 }  // namespace private_ime

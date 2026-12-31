@@ -1,5 +1,7 @@
 #include "ui/CandidateWindow.h"
 
+#include "ui/DisplayStability.h"
+
 #include <QFontMetrics>
 #include <QCursor>
 #include <QDateTime>
@@ -197,6 +199,12 @@ CandidateWindow::CandidateWindow(QWidget* parent) : QWidget(parent) {
         " border: 1px solid #9aa39e;"
         " padding: 8px;"
         "}"));
+
+    new DisplayStability(
+        this, [this] { refreshDisplayMetrics(); }, true);
+    new DisplayStability(
+        scoreTooltip_,
+        [this] { refreshScoreTooltipMetrics(); }, false);
 }
 
 CandidateWindow::~CandidateWindow() {
@@ -273,7 +281,10 @@ void CandidateWindow::showCandidates(const QString& stagedText,
         compositionMetrics.horizontalAdvance(displayedRawInput_);
     compositionWidth_ = std::clamp(
         28 + compositionTextWidth + pageIndicatorWidth, 220, width);
-    setFixedSize(width, kWindowHeight);
+    requestedWindowSize_ = QSize(width, kWindowHeight);
+    lastAnchor_ = anchor;
+    setFixedSize(requestedWindowSize_);
+    enforceNativeWindowLogicalSize(this, requestedWindowSize_);
     revealWithoutActivation();
     placeAt(anchor);
     caretVisible_ = true;
@@ -336,7 +347,10 @@ void CandidateWindow::showSuffixSuggestions(
     }
 
     width = std::max(240, width);
-    setFixedSize(width, kSuffixWindowHeight);
+    requestedWindowSize_ = QSize(width, kSuffixWindowHeight);
+    lastAnchor_ = anchor;
+    setFixedSize(requestedWindowSize_);
+    enforceNativeWindowLogicalSize(this, requestedWindowSize_);
     revealWithoutActivation();
     placeAt(anchor);
     caretTimer_.stop();
@@ -666,9 +680,13 @@ void CandidateWindow::updateHoverTooltip() {
 
 void CandidateWindow::showScoreTooltip(const QString& text,
                                        const QRect& candidateBox) {
+    lastScoreTooltipText_ = text;
+    lastScoreTooltipCandidateBox_ = candidateBox;
+    scoreTooltip_->setFont(cachedUiFont(9));
     scoreTooltip_->setText(text);
     scoreTooltip_->ensurePolished();
     scoreTooltip_->adjustSize();
+    enforceNativeWindowLogicalSize(scoreTooltip_, scoreTooltip_->size());
 
     const auto globalBox =
         QRect(mapToGlobal(candidateBox.topLeft()), candidateBox.size());
@@ -728,6 +746,26 @@ void CandidateWindow::showScoreTooltip(const QString& text,
                                 tooltipSize.height() + 1));
     scoreTooltip_->move(x, y);
     scoreTooltip_->show();
+}
+
+void CandidateWindow::refreshDisplayMetrics() {
+    if (!isVisible() || !requestedWindowSize_.isValid()) {
+        return;
+    }
+
+    setFixedSize(requestedWindowSize_);
+    enforceNativeWindowLogicalSize(this, requestedWindowSize_);
+    placeAt(lastAnchor_);
+    update();
+}
+
+void CandidateWindow::refreshScoreTooltipMetrics() {
+    if (scoreTooltip_ == nullptr || !scoreTooltip_->isVisible() ||
+        lastScoreTooltipText_.isEmpty()) {
+        return;
+    }
+    showScoreTooltip(lastScoreTooltipText_,
+                     lastScoreTooltipCandidateBox_);
 }
 
 QString CandidateWindow::tooltipForCandidate(int index) const {

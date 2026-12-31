@@ -5,8 +5,11 @@
 
 # Personal runtime state if it is ever written outside build/
 /data/user-state.json
+/data/user-state.json.*
 /data/user-phrases.json
 /data/input-route-stats.json
+/data/continuations.json
+/data/custom-languages.json
 
 # Local debug artifacts
 /candidate-position-check.png

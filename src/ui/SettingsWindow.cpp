@@ -2,6 +2,7 @@
 
 #include "core/ContinuationStore.h"
 #include "core/InputRouteStore.h"
+#include "ui/DisplayStability.h"
 
 #include <QAbstractItemView>
 #include <QCheckBox>
@@ -10,6 +11,7 @@
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDoubleSpinBox>
 #include <QEvent>
 #include <QFormLayout>
 #include <QHeaderView>
@@ -17,12 +19,14 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QShowEvent>
 #include <QSpinBox>
+#include <QStackedWidget>
 #include <QStyle>
-#include <QTabWidget>
 #include <QTableWidget>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -426,10 +430,14 @@ private:
 }  // namespace
 
 SettingsWindow::SettingsWindow(QWidget* parent) : QWidget(parent) {
-    setWindowTitle(QStringLiteral("私序输入 · 设置"));
-    resize(900, 650);
-    setMinimumSize(760, 540);
+    setWindowTitle(QStringLiteral("弹性输入法 · 设置"));
+    resize(960, 660);
+    setMinimumSize(820, 540);
     buildUi();
+    stableWindowSize_ = size();
+    stableDevicePixelRatio_ = devicePixelRatioF();
+    new DisplayStability(
+        this, [this] { refreshDisplayMetrics(); }, false, false);
 }
 
 void SettingsWindow::setDataSources(CandidateRepository* repository,
@@ -437,14 +445,19 @@ void SettingsWindow::setDataSources(CandidateRepository* repository,
                                     UserPhraseStore* userPhrases,
                                     InputRuleStore* inputRules,
                                     InputRouteStore* inputRoutes,
-                                    ContinuationStore* continuations) {
+                                    ContinuationStore* continuations,
+                                    CustomLanguageStore* customLanguages,
+                                    PunctuationRuleStore* punctuationRules) {
     repository_ = repository;
     preferences_ = preferences;
     userPhrases_ = userPhrases;
     inputRules_ = inputRules;
     inputRoutes_ = inputRoutes;
     continuations_ = continuations;
+    customLanguages_ = customLanguages;
+    punctuationRules_ = punctuationRules;
     refreshTable();
+    refreshPunctuationRules();
 }
 
 void SettingsWindow::setActive(bool active) {
@@ -463,9 +476,11 @@ void SettingsWindow::setActive(bool active) {
     refreshStateLabel();
 }
 
-void SettingsWindow::setInputMode(bool chineseMode) {
-    chineseMode_ = chineseMode;
+void SettingsWindow::setLanguageState(
+    const InputLanguageState& languageState) {
+    languageState_ = languageState;
     refreshStateLabel();
+    refreshCustomLanguageState();
 }
 
 void SettingsWindow::setPunctuationMode(PunctuationMode punctuationMode) {
@@ -500,10 +515,21 @@ void SettingsWindow::setContinuationSuggestionsEnabled(bool enabled) {
     continuationSuggestionsCheckBox_->setChecked(enabled);
 }
 
+void SettingsWindow::setTrailingInputPenaltyPerCharacter(double value) {
+    if (trailingInputPenaltySpinBox_ == nullptr ||
+        qFuzzyCompare(trailingInputPenaltySpinBox_->value() + 1.0,
+                      value + 1.0)) {
+        return;
+    }
+    const QSignalBlocker blocker(trailingInputPenaltySpinBox_);
+    trailingInputPenaltySpinBox_->setValue(value);
+}
+
 void SettingsWindow::refreshTable() {
     if (repository_ == nullptr || preferences_ == nullptr ||
         userPhrases_ == nullptr || inputRules_ == nullptr ||
-        inputRoutes_ == nullptr || continuations_ == nullptr) {
+        inputRoutes_ == nullptr || continuations_ == nullptr ||
+        customLanguages_ == nullptr) {
         return;
     }
     if (!shouldRefreshTablesImmediately()) {
@@ -589,6 +615,7 @@ void SettingsWindow::refreshTable() {
 
     refreshPhrases();
     refreshContinuations();
+    refreshCustomLanguages();
 
     const int previousRuleRow = ruleTable_->currentRow();
     ruleTable_->setRowCount(0);
@@ -690,6 +717,10 @@ void SettingsWindow::applyCandidateFilter() {
     refreshTable();
 }
 
+void SettingsWindow::applyPhraseFilter() {
+    refreshPhrases();
+}
+
 bool SettingsWindow::candidateMatchesSearch(
     int candidateIndex, const QString& query) const {
     if (repository_ == nullptr || candidateIndex < 0 ||
@@ -713,8 +744,34 @@ bool SettingsWindow::candidateMatchesSearch(
                .contains(normalizedQuery);
 }
 
+bool SettingsWindow::phraseMatchesSearch(
+    int phraseIndex, const QString& query) const {
+    if (userPhrases_ == nullptr || phraseIndex < 0 ||
+        phraseIndex >= userPhrases_->phrases().size()) {
+        return false;
+    }
+    if (query.isEmpty()) {
+        return true;
+    }
+
+    const auto& phrase = userPhrases_->phrases().at(phraseIndex);
+    if (phrase.text.contains(query, Qt::CaseInsensitive) ||
+        phrase.pinyin.contains(query, Qt::CaseInsensitive)) {
+        return true;
+    }
+
+    const QString normalizedQuery = normalizedSearchText(query);
+    return !normalizedQuery.isEmpty() &&
+           userPhrases_->normalizedPinyinAt(phraseIndex)
+               .contains(normalizedQuery);
+}
+
 int SettingsWindow::candidateTableRow(int candidateIndex) const {
     return candidateRowsByIndex_.value(candidateIndex, -1);
+}
+
+int SettingsWindow::phraseTableRow(int phraseIndex) const {
+    return phraseRowsByIndex_.value(phraseIndex, -1);
 }
 
 void SettingsWindow::selectCandidateIndex(int candidateIndex) {
@@ -726,6 +783,15 @@ void SettingsWindow::selectCandidateIndex(int candidateIndex) {
     table_->scrollToItem(table_->item(row, 0));
 }
 
+void SettingsWindow::selectPhraseIndex(int phraseIndex) {
+    const int row = phraseTableRow(phraseIndex);
+    if (row < 0 || row >= phraseTable_->rowCount()) {
+        return;
+    }
+    phraseTable_->selectRow(row);
+    phraseTable_->scrollToItem(phraseTable_->item(row, 0));
+}
+
 void SettingsWindow::refreshPhrases() {
     if (userPhrases_ == nullptr || phraseTable_ == nullptr) {
         return;
@@ -735,13 +801,30 @@ void SettingsWindow::refreshPhrases() {
         return;
     }
 
-    const int previousRow = phraseTable_->currentRow();
+    const int previousPhraseIndex = selectedPhraseIndex();
     phraseTable_->setUpdatesEnabled(false);
     phraseTable_->setRowCount(0);
     const auto& phrases = userPhrases_->phrases();
-    phraseTable_->setRowCount(phrases.size());
-    for (int row = 0; row < phrases.size(); ++row) {
-        const auto& phrase = phrases.at(row);
+    const QString query =
+        phraseSearchEdit_ != nullptr
+            ? phraseSearchEdit_->text().trimmed()
+            : QString();
+    QVector<int> matchingPhraseIndices;
+    matchingPhraseIndices.reserve(phrases.size());
+    for (int index = 0; index < phrases.size(); ++index) {
+        if (phraseMatchesSearch(index, query)) {
+            matchingPhraseIndices.append(index);
+        }
+    }
+
+    phraseTable_->setRowCount(matchingPhraseIndices.size());
+    phraseIndicesByRow_ = matchingPhraseIndices;
+    phraseRowsByIndex_.clear();
+    phraseRowsByIndex_.reserve(matchingPhraseIndices.size());
+    for (int row = 0; row < matchingPhraseIndices.size(); ++row) {
+        const int phraseIndex = matchingPhraseIndices.at(row);
+        const auto& phrase = phrases.at(phraseIndex);
+        phraseRowsByIndex_.insert(phraseIndex, row);
         auto* textItem = new QTableWidgetItem(phrase.text);
         auto* pinyinItem = new QTableWidgetItem(phrase.pinyin);
         auto* priorityItem =
@@ -775,8 +858,16 @@ void SettingsWindow::refreshPhrases() {
     }
     phraseTable_->setUpdatesEnabled(true);
 
-    if (previousRow >= 0 && previousRow < phraseTable_->rowCount()) {
-        phraseTable_->selectRow(previousRow);
+    if (phraseSearchCountLabel_ != nullptr) {
+        phraseSearchCountLabel_->setText(
+            query.isEmpty()
+                ? QStringLiteral("共 %1 条").arg(matchingPhraseIndices.size())
+                : QStringLiteral("显示 %1 / %2 条")
+                      .arg(matchingPhraseIndices.size())
+                      .arg(phrases.size()));
+    }
+    if (previousPhraseIndex >= 0) {
+        selectPhraseIndex(previousPhraseIndex);
     }
     refreshSummary();
 }
@@ -858,7 +949,13 @@ void SettingsWindow::refreshContinuations() {
 void SettingsWindow::refreshSummary() {
     if (repository_ == nullptr || userPhrases_ == nullptr ||
         inputRules_ == nullptr || continuations_ == nullptr ||
-        summaryLabel_ == nullptr) {
+        customLanguages_ == nullptr || punctuationRules_ == nullptr ||
+        candidateStatsLabel_ == nullptr ||
+        phraseStatsLabel_ == nullptr ||
+        continuationStatsLabel_ == nullptr ||
+        customLanguageStatsLabel_ == nullptr ||
+        ruleStatsLabel_ == nullptr ||
+        punctuationStatsLabel_ == nullptr) {
         return;
     }
 
@@ -871,17 +968,42 @@ void SettingsWindow::refreshSummary() {
     const auto enabledRuleCount = std::count_if(
         rules.cbegin(), rules.cend(),
         [](const auto& rule) { return rule.enabled; });
-    summaryLabel_->setText(
-        QStringLiteral("单字词库 %1 条：规范字 %2 条，扩展 / 异体 %3 条；"
-                       "用户词组 %4 条；输入改写规则 %5 条，启用 %6 条；"
-                       "连锁续写 %7 对。")
+    const auto& punctuationRules = punctuationRules_->rules();
+    const auto enabledPunctuationRuleCount = std::count_if(
+        punctuationRules.cbegin(), punctuationRules.cend(),
+        [](const auto& rule) { return rule.enabled; });
+    int customRuleCount = 0;
+    int enabledCustomRuleCount = 0;
+    for (const auto& group : customLanguages_->groups()) {
+        customRuleCount += group.rules.size();
+        enabledCustomRuleCount += std::count_if(
+            group.rules.cbegin(), group.rules.cend(),
+            [](const auto& rule) { return rule.enabled; });
+    }
+    candidateStatsLabel_->setText(
+        QStringLiteral("单字词库 %1 条：规范字 %2 条，扩展 / 异体 %3 条")
             .arg(candidates.size())
             .arg(standardCount)
-            .arg(candidates.size() - standardCount)
-            .arg(phrases.size())
-            .arg(rules.size())
-            .arg(enabledRuleCount)
+            .arg(candidates.size() - standardCount));
+    phraseStatsLabel_->setText(
+        QStringLiteral("用户词组 %1 条")
+            .arg(phrases.size()));
+    continuationStatsLabel_->setText(
+        QStringLiteral("连锁续写 %1 对")
             .arg(continuations_->pairCount()));
+    customLanguageStatsLabel_->setText(
+        QStringLiteral("自定义语言组 %1 个，规则 %2 条（启用 %3 条）")
+            .arg(customLanguages_->groups().size())
+            .arg(customRuleCount)
+            .arg(enabledCustomRuleCount));
+    ruleStatsLabel_->setText(
+        QStringLiteral("输入改写规则 %1 条，启用 %2 条")
+            .arg(rules.size())
+            .arg(enabledRuleCount));
+    punctuationStatsLabel_->setText(
+        QStringLiteral("标点转换规则 %1 条，启用 %2 条")
+            .arg(punctuationRules.size())
+            .arg(enabledPunctuationRuleCount));
 }
 
 void SettingsWindow::closeEvent(QCloseEvent* event) {
@@ -903,8 +1025,23 @@ void SettingsWindow::changeEvent(QEvent* event) {
     });
 }
 
+void SettingsWindow::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    if (refreshingDisplay_ || isMaximized() || isFullScreen() ||
+        stableDevicePixelRatio_ <= 0.0 ||
+        displayEnvironmentIsSettling()) {
+        return;
+    }
+    if (std::abs(devicePixelRatioF() - stableDevicePixelRatio_) < 0.01) {
+        stableWindowSize_ = event->size();
+    }
+}
+
 void SettingsWindow::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
+    if (!stableWindowSize_.isValid()) {
+        stableWindowSize_ = size();
+    }
     if (tableRefreshPending_) {
         QTimer::singleShot(0, this, [this] {
             if (tableRefreshPending_ &&
@@ -915,22 +1052,36 @@ void SettingsWindow::showEvent(QShowEvent* event) {
     }
 }
 
+void SettingsWindow::refreshDisplayMetrics() {
+    if (isMinimized() || isMaximized() || isFullScreen()) {
+        return;
+    }
+
+    QSize targetSize = stableWindowSize_;
+    if (!targetSize.isValid()) {
+        targetSize = size();
+    }
+    targetSize.setWidth(
+        std::max(targetSize.width(), minimumWidth()));
+    targetSize.setHeight(
+        std::max(targetSize.height(), minimumHeight()));
+
+    if (size() != targetSize) {
+        refreshingDisplay_ = true;
+        resize(targetSize);
+        refreshingDisplay_ = false;
+    }
+    ensureWindowWithinAvailableScreen(this);
+    if (!displayEnvironmentIsSettling()) {
+        stableDevicePixelRatio_ = devicePixelRatioF();
+    }
+}
+
 bool SettingsWindow::shouldRefreshTablesImmediately() const {
     return isVisible() && !isMinimized() && isActiveWindow();
 }
 
 void SettingsWindow::buildUi() {
-    auto* title = new QLabel(QStringLiteral("私序输入"), this);
-    title->setObjectName(QStringLiteral("title"));
-    auto* subtitle = new QLabel(
-        QStringLiteral("一个由你掌控候选排序的 Windows 输入原型"), this);
-    subtitle->setObjectName(QStringLiteral("subtitle"));
-
-    auto* titleBlock = new QVBoxLayout;
-    titleBlock->setSpacing(2);
-    titleBlock->addWidget(title);
-    titleBlock->addWidget(subtitle);
-
     toggleButton_ = new QPushButton(this);
     toggleButton_->setObjectName(QStringLiteral("toggleButton"));
     toggleButton_->setCheckable(true);
@@ -941,23 +1092,29 @@ void SettingsWindow::buildUi() {
         }
     });
 
-    auto* header = new QHBoxLayout;
-    header->addLayout(titleBlock, 1);
-    header->addWidget(toggleButton_, 0, Qt::AlignVCenter);
-
     stateLabel_ = new QLabel(this);
     stateLabel_->setObjectName(QStringLiteral("stateLabel"));
     stateLabel_->setWordWrap(true);
 
     auto* shortcut = new QLabel(
-        QStringLiteral("快捷键  Ctrl+Alt+Space 接管  ·  Shift 切换中英文  ·  字母输入  ·  左右移动/选词  ·  "
+        QStringLiteral("快捷键  Ctrl+Alt+Space 接管  ·  Shift 切换语言模式  ·  字母输入  ·  左右移动/选词  ·  "
                        "数字或空格上屏  ·  Backspace/Delete 删除拼音  ·  Esc 清除  ·  PgUp/PgDn 翻页"),
         this);
     shortcut->setObjectName(QStringLiteral("shortcut"));
     shortcut->setWordWrap(true);
 
-    summaryLabel_ = new QLabel(this);
-    summaryLabel_->setObjectName(QStringLiteral("summary"));
+    candidateStatsLabel_ = new QLabel(this);
+    candidateStatsLabel_->setObjectName(QStringLiteral("pageStats"));
+    phraseStatsLabel_ = new QLabel(this);
+    phraseStatsLabel_->setObjectName(QStringLiteral("pageStats"));
+    continuationStatsLabel_ = new QLabel(this);
+    continuationStatsLabel_->setObjectName(QStringLiteral("pageStats"));
+    customLanguageStatsLabel_ = new QLabel(this);
+    customLanguageStatsLabel_->setObjectName(QStringLiteral("pageStats"));
+    ruleStatsLabel_ = new QLabel(this);
+    ruleStatsLabel_->setObjectName(QStringLiteral("pageStats"));
+    punctuationStatsLabel_ = new QLabel(this);
+    punctuationStatsLabel_->setObjectName(QStringLiteral("pageStats"));
 
     phraseCompletionCheckBox_ = new QCheckBox(
         QStringLiteral("用户词组向后补全"), this);
@@ -987,12 +1144,35 @@ void SettingsWindow::buildUi() {
     connect(continuationSuggestionsCheckBox_, &QCheckBox::toggled, this,
             &SettingsWindow::continuationSuggestionsEnabledChanged);
 
+    trailingInputPenaltySpinBox_ = new QDoubleSpinBox(this);
+    trailingInputPenaltySpinBox_->setRange(0.0, 1000.0);
+    trailingInputPenaltySpinBox_->setDecimals(1);
+    trailingInputPenaltySpinBox_->setSingleStep(5.0);
+    trailingInputPenaltySpinBox_->setValue(50.0);
+    trailingInputPenaltySpinBox_->setSuffix(QStringLiteral(" 分 / 字符"));
+    trailingInputPenaltySpinBox_->setKeyboardTracking(false);
+    trailingInputPenaltySpinBox_->setMaximumWidth(190);
+    trailingInputPenaltySpinBox_->setToolTip(
+        QStringLiteral(
+            "每个尚未被候选消耗的尾部输入字符都会从匹配分中扣除这个数值。"
+            "修改后立即按当前输入重新排序。"));
+    connect(trailingInputPenaltySpinBox_,
+            qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+            &SettingsWindow::trailingInputPenaltyPerCharacterChanged);
+
     auto* completionOptions = new QHBoxLayout;
     completionOptions->setSpacing(22);
     completionOptions->addWidget(phraseCompletionCheckBox_);
     completionOptions->addWidget(suffixSuggestionsCheckBox_);
     completionOptions->addWidget(continuationSuggestionsCheckBox_);
     completionOptions->addStretch(1);
+
+    auto* scoreOptions = new QHBoxLayout;
+    scoreOptions->setSpacing(12);
+    scoreOptions->addWidget(
+        new QLabel(QStringLiteral("未消耗尾字符惩罚"), this));
+    scoreOptions->addWidget(trailingInputPenaltySpinBox_);
+    scoreOptions->addStretch(1);
 
     candidateSearchEdit_ = new QLineEdit(this);
     candidateSearchEdit_->setPlaceholderText(
@@ -1003,6 +1183,16 @@ void SettingsWindow::buildUi() {
         QStringLiteral("candidateSearchCount"));
     connect(candidateSearchEdit_, &QLineEdit::textChanged, this,
             [this](const QString&) { applyCandidateFilter(); });
+
+    phraseSearchEdit_ = new QLineEdit(this);
+    phraseSearchEdit_->setPlaceholderText(
+        QStringLiteral("搜索词组或拼音"));
+    phraseSearchEdit_->setClearButtonEnabled(true);
+    phraseSearchCountLabel_ = new QLabel(this);
+    phraseSearchCountLabel_->setObjectName(
+        QStringLiteral("phraseSearchCount"));
+    connect(phraseSearchEdit_, &QLineEdit::textChanged, this,
+            [this](const QString&) { applyPhraseFilter(); });
 
     table_ = new QTableWidget(this);
     table_->setColumnCount(6);
@@ -1097,6 +1287,101 @@ void SettingsWindow::buildUi() {
     connect(ruleTable_, &QTableWidget::cellDoubleClicked, this,
             [this](int, int) { editSelectedInputRule(); });
 
+    punctuationRuleTable_ = new QTableWidget(this);
+    punctuationRuleTable_->setColumnCount(4);
+    punctuationRuleTable_->setHorizontalHeaderLabels(
+        {QStringLiteral("启用"), QStringLiteral("按键"),
+         QStringLiteral("中文输出"),
+         QStringLiteral("第二输出（引号交替）")});
+    punctuationRuleTable_->horizontalHeader()->setSectionResizeMode(
+        0, QHeaderView::ResizeToContents);
+    punctuationRuleTable_->horizontalHeader()->setSectionResizeMode(
+        1, QHeaderView::ResizeToContents);
+    punctuationRuleTable_->horizontalHeader()->setSectionResizeMode(
+        2, QHeaderView::Stretch);
+    punctuationRuleTable_->horizontalHeader()->setSectionResizeMode(
+        3, QHeaderView::Stretch);
+    punctuationRuleTable_->verticalHeader()->setVisible(false);
+    punctuationRuleTable_->setSelectionBehavior(
+        QAbstractItemView::SelectRows);
+    punctuationRuleTable_->setSelectionMode(
+        QAbstractItemView::SingleSelection);
+    punctuationRuleTable_->setEditTriggers(
+        QAbstractItemView::NoEditTriggers);
+    punctuationRuleTable_->setAlternatingRowColors(true);
+    punctuationRuleTable_->setShowGrid(false);
+    punctuationRuleTable_->verticalHeader()->setDefaultSectionSize(48);
+
+    punctuationSaveTimer_ = new QTimer(this);
+    punctuationSaveTimer_->setSingleShot(true);
+    punctuationSaveTimer_->setInterval(320);
+    connect(punctuationSaveTimer_, &QTimer::timeout, this,
+            &SettingsWindow::punctuationRulesEdited);
+
+    customLanguageGroupCombo_ = new QComboBox(this);
+    customLanguageGroupCombo_->setMinimumWidth(220);
+    customLanguageGroupCombo_->setSizeAdjustPolicy(
+        QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    customLanguageGroupCombo_->setMinimumContentsLength(20);
+    connect(customLanguageGroupCombo_,
+            qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this](int) { refreshCustomLanguageRules(); });
+
+    customLanguageCycleCheckBox_ = new QCheckBox(
+        QStringLiteral("参与 Shift 循环"), this);
+    customLanguageCycleCheckBox_->setToolTip(
+        QStringLiteral(
+            "关闭后，这个组仍可在本页通过“设为当前语言”直接启用，"
+            "但单击 Shift 或悬浮栏模式按钮时会跳过它。"));
+    connect(customLanguageCycleCheckBox_, &QCheckBox::toggled, this,
+            &SettingsWindow::toggleCustomLanguageCycle);
+
+    customLanguageHintLabel_ = new QLabel(this);
+    customLanguageHintLabel_->setObjectName(QStringLiteral("hintLabel"));
+    customLanguageHintLabel_->setWordWrap(true);
+
+    customLanguageRuleTable_ = new QTableWidget(this);
+    customLanguageRuleTable_->setObjectName(
+        QStringLiteral("customLanguageRuleTable"));
+    customLanguageRuleTable_->setColumnCount(3);
+    customLanguageRuleTable_->setHorizontalHeaderLabels(
+        {QStringLiteral("状态"), QStringLiteral("触发字符"),
+         QStringLiteral("替换为")});
+    customLanguageRuleTable_->horizontalHeader()->setSectionResizeMode(
+        0, QHeaderView::ResizeToContents);
+    customLanguageRuleTable_->horizontalHeader()->setSectionResizeMode(
+        1, QHeaderView::Stretch);
+    customLanguageRuleTable_->horizontalHeader()->setSectionResizeMode(
+        2, QHeaderView::Stretch);
+    customLanguageRuleTable_->verticalHeader()->setVisible(false);
+    customLanguageRuleTable_->setSelectionBehavior(
+        QAbstractItemView::SelectRows);
+    customLanguageRuleTable_->setSelectionMode(
+        QAbstractItemView::SingleSelection);
+    customLanguageRuleTable_->setEditTriggers(
+        QAbstractItemView::DoubleClicked |
+        QAbstractItemView::EditKeyPressed |
+        QAbstractItemView::AnyKeyPressed);
+    customLanguageRuleTable_->setAlternatingRowColors(true);
+    customLanguageRuleTable_->setShowGrid(false);
+    customLanguageRuleTable_->verticalHeader()->setDefaultSectionSize(34);
+    connect(customLanguageRuleTable_,
+            &QTableWidget::itemChanged, this,
+            &SettingsWindow::customLanguageRuleItemChanged);
+    connect(customLanguageRuleTable_, &QTableWidget::cellClicked, this,
+            [this](int row, int column) {
+                if (column != 1 && column != 2) {
+                    return;
+                }
+                auto* item =
+                    customLanguageRuleTable_->item(row, column);
+                if (item == nullptr) {
+                    return;
+                }
+                customLanguageRuleTable_->setCurrentCell(row, column);
+                customLanguageRuleTable_->editItem(item);
+            });
+
     auto* addButton = new QPushButton(QStringLiteral("新增词条"), this);
     auto* editButton = new QPushButton(QStringLiteral("编辑"), this);
     auto* deleteButton = new QPushButton(QStringLiteral("删除"), this);
@@ -1123,6 +1408,28 @@ void SettingsWindow::buildUi() {
     auto* deleteRuleButton = new QPushButton(QStringLiteral("删除"), this);
     auto* ruleUpButton = new QPushButton(QStringLiteral("上移"), this);
     auto* ruleDownButton = new QPushButton(QStringLiteral("下移"), this);
+    auto* addCustomLanguageButton =
+        new QPushButton(QStringLiteral("新增语言组"), this);
+    auto* renameCustomLanguageButton =
+        new QPushButton(QStringLiteral("重命名"), this);
+    auto* deleteCustomLanguageButton =
+        new QPushButton(QStringLiteral("删除语言组"), this);
+    auto* activateCustomLanguageButton =
+        new QPushButton(QStringLiteral("设为当前语言"), this);
+    auto* addCustomLanguageRuleButton =
+        new QPushButton(QStringLiteral("新增规则"), this);
+    auto* editCustomLanguageRuleButton =
+        new QPushButton(QStringLiteral("编辑"), this);
+    auto* toggleCustomLanguageRuleButton =
+        new QPushButton(QStringLiteral("启用 / 停用"), this);
+    auto* deleteCustomLanguageRuleButton =
+        new QPushButton(QStringLiteral("删除规则"), this);
+    auto* customLanguageRuleUpButton =
+        new QPushButton(QStringLiteral("上移"), this);
+    auto* customLanguageRuleDownButton =
+        new QPushButton(QStringLiteral("下移"), this);
+    auto* resetPunctuationRulesButton =
+        new QPushButton(QStringLiteral("恢复默认规则"), this);
     auto* reloadButton = new QPushButton(QStringLiteral("重新加载词库"), this);
     auto* dataButton = new QPushButton(QStringLiteral("打开数据目录"), this);
     auto* quitButton = new QPushButton(QStringLiteral("退出程序"), this);
@@ -1163,6 +1470,28 @@ void SettingsWindow::buildUi() {
             [this] { moveSelectedInputRule(-1); });
     connect(ruleDownButton, &QPushButton::clicked, this,
             [this] { moveSelectedInputRule(1); });
+    connect(addCustomLanguageButton, &QPushButton::clicked, this,
+            &SettingsWindow::addCustomLanguageGroup);
+    connect(renameCustomLanguageButton, &QPushButton::clicked, this,
+            &SettingsWindow::renameCustomLanguageGroup);
+    connect(deleteCustomLanguageButton, &QPushButton::clicked, this,
+            &SettingsWindow::deleteCustomLanguageGroup);
+    connect(activateCustomLanguageButton, &QPushButton::clicked, this,
+            &SettingsWindow::activateSelectedCustomLanguage);
+    connect(addCustomLanguageRuleButton, &QPushButton::clicked, this,
+            &SettingsWindow::addCustomLanguageRule);
+    connect(editCustomLanguageRuleButton, &QPushButton::clicked, this,
+            &SettingsWindow::editSelectedCustomLanguageRule);
+    connect(toggleCustomLanguageRuleButton, &QPushButton::clicked, this,
+            &SettingsWindow::toggleSelectedCustomLanguageRule);
+    connect(deleteCustomLanguageRuleButton, &QPushButton::clicked, this,
+            &SettingsWindow::deleteSelectedCustomLanguageRule);
+    connect(customLanguageRuleUpButton, &QPushButton::clicked, this,
+            [this] { moveSelectedCustomLanguageRule(-1); });
+    connect(customLanguageRuleDownButton, &QPushButton::clicked, this,
+            [this] { moveSelectedCustomLanguageRule(1); });
+    connect(resetPunctuationRulesButton, &QPushButton::clicked, this,
+            &SettingsWindow::resetPunctuationRules);
     connect(reloadButton, &QPushButton::clicked, this,
             &SettingsWindow::reloadRequested);
     connect(dataButton, &QPushButton::clicked, this,
@@ -1206,7 +1535,53 @@ void SettingsWindow::buildUi() {
     ruleActions->addWidget(ruleDownButton);
     ruleActions->addStretch(1);
 
+    auto* customLanguageGroupActions = new QHBoxLayout;
+    customLanguageGroupActions->setSpacing(8);
+    customLanguageGroupActions->addWidget(addCustomLanguageButton);
+    customLanguageGroupActions->addWidget(renameCustomLanguageButton);
+    customLanguageGroupActions->addWidget(deleteCustomLanguageButton);
+    customLanguageGroupActions->addSpacing(12);
+    customLanguageGroupActions->addWidget(activateCustomLanguageButton);
+    customLanguageGroupActions->addStretch(1);
+
+    auto* customLanguageRuleActions = new QHBoxLayout;
+    customLanguageRuleActions->setSpacing(8);
+    customLanguageRuleActions->addWidget(addCustomLanguageRuleButton);
+    customLanguageRuleActions->addWidget(editCustomLanguageRuleButton);
+    customLanguageRuleActions->addWidget(toggleCustomLanguageRuleButton);
+    customLanguageRuleActions->addWidget(deleteCustomLanguageRuleButton);
+    customLanguageRuleActions->addSpacing(12);
+    customLanguageRuleActions->addWidget(customLanguageRuleUpButton);
+    customLanguageRuleActions->addWidget(customLanguageRuleDownButton);
+    customLanguageRuleActions->addStretch(1);
+
+    auto* punctuationActions = new QHBoxLayout;
+    punctuationActions->setSpacing(8);
+    punctuationActions->addWidget(resetPunctuationRulesButton);
+    punctuationActions->addStretch(1);
+
+    auto* generalPage = new QWidget(this);
+    generalPage->setObjectName(QStringLiteral("settingsPage"));
+    auto* generalLayout = new QVBoxLayout(generalPage);
+    generalLayout->setContentsMargins(10, 12, 10, 10);
+    generalLayout->setSpacing(12);
+    generalLayout->addWidget(toggleButton_);
+    generalLayout->addWidget(stateLabel_);
+    generalLayout->addWidget(shortcut);
+    generalLayout->addSpacing(2);
+    generalLayout->addLayout(completionOptions);
+    generalLayout->addLayout(scoreOptions);
+    generalLayout->addStretch(1);
+    auto* generalActions = new QHBoxLayout;
+    generalActions->setSpacing(8);
+    generalActions->addWidget(reloadButton);
+    generalActions->addWidget(dataButton);
+    generalActions->addStretch(1);
+    generalActions->addWidget(quitButton);
+    generalLayout->addLayout(generalActions);
+
     auto* candidatePage = new QWidget(this);
+    candidatePage->setObjectName(QStringLiteral("settingsPage"));
     auto* candidateLayout = new QVBoxLayout(candidatePage);
     candidateLayout->setContentsMargins(10, 12, 10, 10);
     candidateLayout->setSpacing(10);
@@ -1215,17 +1590,26 @@ void SettingsWindow::buildUi() {
     candidateSearchLayout->addWidget(candidateSearchEdit_, 1);
     candidateSearchLayout->addWidget(candidateSearchCountLabel_, 0);
     candidateLayout->addLayout(candidateSearchLayout);
+    candidateLayout->addWidget(candidateStatsLabel_);
     candidateLayout->addWidget(table_, 1);
     candidateLayout->addLayout(primaryActions);
 
     auto* phrasePage = new QWidget(this);
+    phrasePage->setObjectName(QStringLiteral("settingsPage"));
     auto* phraseLayout = new QVBoxLayout(phrasePage);
     phraseLayout->setContentsMargins(10, 12, 10, 10);
     phraseLayout->setSpacing(10);
+    auto* phraseSearchLayout = new QHBoxLayout;
+    phraseSearchLayout->setSpacing(10);
+    phraseSearchLayout->addWidget(phraseSearchEdit_, 1);
+    phraseSearchLayout->addWidget(phraseSearchCountLabel_, 0);
+    phraseLayout->addLayout(phraseSearchLayout);
+    phraseLayout->addWidget(phraseStatsLabel_);
     phraseLayout->addWidget(phraseTable_, 1);
     phraseLayout->addLayout(phraseActions);
 
     auto* continuationPage = new QWidget(this);
+    continuationPage->setObjectName(QStringLiteral("settingsPage"));
     auto* continuationLayout = new QVBoxLayout(continuationPage);
     continuationLayout->setContentsMargins(10, 12, 10, 10);
     continuationLayout->setSpacing(10);
@@ -1238,10 +1622,12 @@ void SettingsWindow::buildUi() {
     continuationHint->setObjectName(QStringLiteral("hintLabel"));
     continuationHint->setWordWrap(true);
     continuationLayout->addWidget(continuationHint);
+    continuationLayout->addWidget(continuationStatsLabel_);
     continuationLayout->addWidget(continuationTable_, 1);
     continuationLayout->addLayout(continuationActions);
 
     auto* rulePage = new QWidget(this);
+    rulePage->setObjectName(QStringLiteral("settingsPage"));
     auto* ruleLayout = new QVBoxLayout(rulePage);
     ruleLayout->setContentsMargins(10, 12, 10, 10);
     ruleLayout->setSpacing(10);
@@ -1253,37 +1639,104 @@ void SettingsWindow::buildUi() {
     ruleHint->setObjectName(QStringLiteral("hintLabel"));
     ruleHint->setWordWrap(true);
     ruleLayout->addWidget(ruleHint);
+    ruleLayout->addWidget(ruleStatsLabel_);
     ruleLayout->addWidget(ruleTable_, 1);
     ruleLayout->addLayout(ruleActions);
 
-    auto* tabs = new QTabWidget(this);
-    tabs->addTab(candidatePage, QStringLiteral("单字词库"));
-    tabs->addTab(phrasePage, QStringLiteral("用户词组"));
-    tabs->addTab(continuationPage, QStringLiteral("连锁续写"));
-    tabs->addTab(rulePage, QStringLiteral("输入改写"));
+    auto* punctuationPage = new QWidget(this);
+    punctuationPage->setObjectName(QStringLiteral("settingsPage"));
+    auto* punctuationLayout = new QVBoxLayout(punctuationPage);
+    punctuationLayout->setContentsMargins(10, 12, 10, 10);
+    punctuationLayout->setSpacing(10);
+    auto* punctuationHint = new QLabel(
+        QStringLiteral(
+            "这些规则只在“标点跟随语言”且当前为中文时生效。"
+            "停用某一项会保留按键原本输出的字符，不再替换。"
+            "引号的第二输出用于左右交替，其他规则只使用中文输出。"
+            "“固定中文标点”模式继续使用输入法内置映射。"),
+        punctuationPage);
+    punctuationHint->setObjectName(QStringLiteral("hintLabel"));
+    punctuationHint->setWordWrap(true);
+    punctuationLayout->addWidget(punctuationHint);
+    punctuationLayout->addWidget(punctuationStatsLabel_);
+    punctuationLayout->addWidget(punctuationRuleTable_, 1);
+    punctuationLayout->addLayout(punctuationActions);
 
-    auto* secondaryActions = new QHBoxLayout;
-    secondaryActions->setSpacing(8);
-    secondaryActions->addWidget(reloadButton);
-    secondaryActions->addWidget(dataButton);
-    secondaryActions->addStretch(1);
-    secondaryActions->addWidget(quitButton);
+    auto* customLanguagePage = new QWidget(this);
+    customLanguagePage->setObjectName(QStringLiteral("settingsPage"));
+    auto* customLanguageLayout = new QVBoxLayout(customLanguagePage);
+    customLanguageLayout->setContentsMargins(10, 12, 10, 10);
+    customLanguageLayout->setSpacing(10);
+    auto* customLanguageSelector = new QHBoxLayout;
+    customLanguageSelector->setSpacing(10);
+    customLanguageSelector->addWidget(
+        new QLabel(QStringLiteral("语言组"), customLanguagePage));
+    customLanguageSelector->addWidget(customLanguageGroupCombo_);
+    customLanguageSelector->addWidget(customLanguageCycleCheckBox_);
+    customLanguageSelector->addStretch(1);
+    customLanguageLayout->addLayout(customLanguageSelector);
+    customLanguageLayout->addWidget(customLanguageHintLabel_);
+    customLanguageLayout->addWidget(customLanguageStatsLabel_);
+    customLanguageLayout->addWidget(customLanguageRuleTable_, 1);
+    customLanguageLayout->addLayout(customLanguageRuleActions);
+    customLanguageLayout->addLayout(customLanguageGroupActions);
 
-    auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(28, 24, 28, 22);
-    layout->setSpacing(14);
-    layout->addLayout(header);
-    layout->addWidget(stateLabel_);
-    layout->addWidget(shortcut);
-    layout->addSpacing(4);
-    layout->addWidget(summaryLabel_);
-    layout->addLayout(completionOptions);
-    layout->addWidget(tabs, 1);
-    layout->addLayout(secondaryActions);
+    auto* pages = new QStackedWidget(this);
+    pages->setObjectName(QStringLiteral("settingsPages"));
+    pages->addWidget(generalPage);
+    pages->addWidget(candidatePage);
+    pages->addWidget(phrasePage);
+    pages->addWidget(continuationPage);
+    pages->addWidget(customLanguagePage);
+    pages->addWidget(rulePage);
+    pages->addWidget(punctuationPage);
+
+    auto* sidebar = new QWidget(this);
+    sidebar->setObjectName(QStringLiteral("settingsSidebar"));
+    sidebar->setFixedWidth(224);
+    auto* sidebarLayout = new QVBoxLayout(sidebar);
+    sidebarLayout->setContentsMargins(18, 22, 16, 20);
+    sidebarLayout->setSpacing(12);
+
+    auto* navigation = new QListWidget(sidebar);
+    navigation->setObjectName(QStringLiteral("settingsNavigation"));
+    navigation->setUniformItemSizes(true);
+    navigation->setSpacing(2);
+    navigation->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    const QStringList navigationLabels = {
+        QStringLiteral("常规设置"),
+        QStringLiteral("单字词库"),
+        QStringLiteral("用户词组"),
+        QStringLiteral("连锁续写"),
+        QStringLiteral("自定义语言组"),
+        QStringLiteral("输入改写"),
+        QStringLiteral("标点转换"),
+    };
+    for (const auto& label : navigationLabels) {
+        auto* item = new QListWidgetItem(label, navigation);
+        item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    }
+    sidebarLayout->addWidget(navigation, 1);
+    connect(navigation, &QListWidget::currentRowChanged, pages,
+            &QStackedWidget::setCurrentIndex);
+    navigation->setCurrentRow(0);
+
+    auto* contentPanel = new QWidget(this);
+    contentPanel->setObjectName(QStringLiteral("settingsContentPanel"));
+    auto* contentLayout = new QVBoxLayout(contentPanel);
+    contentLayout->setContentsMargins(24, 20, 22, 20);
+    contentLayout->setSpacing(10);
+    contentLayout->addWidget(pages, 1);
+
+    auto* layout = new QHBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    layout->addWidget(sidebar);
+    layout->addWidget(contentPanel, 1);
 
     setStyleSheet(QStringLiteral(R"(
         QWidget {
-            background: #f4f4f0;
+            background: #ffffff;
             color: #1c2823;
             font-family: "Microsoft YaHei UI";
             font-size: 13px;
@@ -1314,14 +1767,14 @@ void SettingsWindow::buildUi() {
             padding: 8px 11px;
             border: 1px solid #d9ddd8;
         }
-        QLabel#summary {
+        QLabel#pageStats {
             color: #59665f;
             font-weight: 600;
         }
         QLabel#hintLabel {
             color: #6d7b74;
         }
-        QLabel#candidateSearchCount {
+        QLabel#candidateSearchCount, QLabel#phraseSearchCount {
             color: #6d7b74;
             min-width: 110px;
         }
@@ -1342,7 +1795,7 @@ void SettingsWindow::buildUi() {
             border: 1px solid #1a6b58;
         }
         QPushButton {
-            background: #fbfbf8;
+            background: #ffffff;
             border: 1px solid #cfd5d0;
             padding: 7px 13px;
             color: #26342d;
@@ -1370,32 +1823,46 @@ void SettingsWindow::buildUi() {
             border-color: #d6b9b4;
         }
         QTableWidget {
-            background: #fbfbf8;
-            alternate-background-color: #f4f5f1;
+            background: #ffffff;
+            alternate-background-color: #f7f8f5;
             border: 1px solid #d4d9d4;
             selection-background-color: #dcebe4;
             selection-color: #17251f;
             gridline-color: transparent;
         }
-        QTabWidget::pane {
-            border: 1px solid #d4d9d4;
-            background: #fbfbf8;
+        QWidget#settingsSidebar {
+            background: #ffffff;
+            border-right: 1px solid #d4d9d4;
         }
-        QTabBar::tab {
-            background: #e9ebe6;
+        QWidget#settingsContentPanel {
+            background: #ffffff;
+        }
+        QListWidget#settingsNavigation {
+            background: #ffffff;
+            border: none;
+            outline: none;
+            padding: 6px;
+        }
+        QListWidget#settingsNavigation::item {
+            min-height: 32px;
+            padding: 6px 12px;
             color: #59665f;
-            border: 1px solid #d4d9d4;
-            border-bottom: none;
-            padding: 8px 18px;
-            margin-right: 2px;
+            border: none;
         }
-        QTabBar::tab:selected {
-            background: #fbfbf8;
-            color: #1a6b58;
+        QListWidget#settingsNavigation::item:selected {
+            background: #1a6b58;
+            color: #ffffff;
             font-weight: 600;
         }
-        QTabBar::tab:hover:!selected {
+        QListWidget#settingsNavigation::item:hover:!selected {
             background: #eff2ed;
+        }
+        QStackedWidget#settingsPages {
+            background: #ffffff;
+            border: none;
+        }
+        QWidget#settingsPage {
+            background: #ffffff;
         }
         QHeaderView::section {
             background: #e9ebe6;
@@ -1409,13 +1876,37 @@ void SettingsWindow::buildUi() {
             padding: 5px;
             border-bottom: 1px solid #eceeea;
         }
-        QLineEdit, QSpinBox {
-            background: #fbfbf8;
+        QTableWidget#customLanguageRuleTable::item {
+            padding: 0;
+        }
+        QTableWidget#customLanguageRuleTable QLineEdit {
+            margin: 0;
+            padding: 0;
+            border: none;
+            background: transparent;
+        }
+        QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
+            background: #ffffff;
             border: 1px solid #cbd2cc;
-            padding: 6px 8px;
+            min-height: 28px;
             selection-background-color: #2b7b66;
         }
-        QLineEdit:focus, QSpinBox:focus {
+        QComboBox {
+            padding-right: 20px;
+        }
+        QLineEdit#punctuationOutputEdit {
+            min-height: 24px;
+            padding: 0 4px;
+        }
+        QWidget#punctuationCellHost {
+            background: transparent;
+        }
+        QCheckBox#punctuationToggle {
+            background: transparent;
+            padding: 0;
+            spacing: 0;
+        }
+        QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
             border-color: #2b7b66;
         }
     )"));
@@ -1427,16 +1918,25 @@ void SettingsWindow::refreshStateLabel() {
     }
 
     const auto mode =
-        chineseMode_ ? QStringLiteral("中文模式") : QStringLiteral("英文模式");
+        QStringLiteral("%1模式").arg(languageState_.displayName());
+    const bool chinesePunctuation =
+        !languageState_.isCustom() &&
+        (punctuationMode_ == PunctuationMode::Chinese ||
+         (punctuationMode_ == PunctuationMode::FollowLanguage &&
+          languageState_.isChinese()));
     QString punctuation;
     switch (punctuationMode_) {
     case PunctuationMode::FollowLanguage:
         punctuation =
-            chineseMode_ ? QStringLiteral("标点跟随语言（中文标点）")
-                         : QStringLiteral("标点跟随语言（英文标点）");
+            chinesePunctuation
+                ? QStringLiteral("标点跟随语言（中文标点）")
+                : QStringLiteral("标点跟随语言（英文标点）");
         break;
     case PunctuationMode::Chinese:
-        punctuation = QStringLiteral("固定中文标点");
+        punctuation =
+            languageState_.isCustom()
+                ? QStringLiteral("固定中文标点（自定义组使用英文标点）")
+                : QStringLiteral("固定中文标点");
         break;
     case PunctuationMode::English:
         punctuation = QStringLiteral("固定英文标点");
@@ -1444,9 +1944,18 @@ void SettingsWindow::refreshStateLabel() {
     }
     stateLabel_->setText(
         active_
-            ? QStringLiteral("正在接管输入，当前为%1、%2，候选窗不会抢走目标窗口焦点。")
-                  .arg(mode, punctuation)
-            : QStringLiteral("当前放行所有普通输入；按 Ctrl+Alt+Space 接管，Shift 切换中英文。"));
+            ? (languageState_.isCustom()
+                   ? QStringLiteral(
+                         "正在接管输入，当前为%1、%2。普通按键直接放行，"
+                         "只有完整命中启用规则时才会回删并替换。")
+                         .arg(mode, punctuation)
+                   : QStringLiteral(
+                         "正在接管输入，当前为%1、%2，候选窗不会抢走"
+                         "目标窗口焦点。")
+                         .arg(mode, punctuation))
+            : QStringLiteral(
+                  "当前放行所有普通输入；按 Ctrl+Alt+Space 接管，"
+                  "Shift 切换语言模式。"));
 }
 
 void SettingsWindow::addCandidate() {
@@ -1593,7 +2102,7 @@ void SettingsWindow::adjustSelectedCandidateUsage() {
 }
 
 void SettingsWindow::deleteSelectedPhrase() {
-    const int row = selectedPhraseRow();
+    const int row = selectedPhraseIndex();
     if (userPhrases_ == nullptr || row < 0 ||
         row >= userPhrases_->phrases().size()) {
         return;
@@ -1614,7 +2123,7 @@ void SettingsWindow::deleteSelectedPhrase() {
 }
 
 void SettingsWindow::changeSelectedPhrasePriority(int delta) {
-    const int row = selectedPhraseRow();
+    const int row = selectedPhraseIndex();
     if (userPhrases_ == nullptr || row < 0 ||
         row >= userPhrases_->phrases().size()) {
         return;
@@ -1627,11 +2136,11 @@ void SettingsWindow::changeSelectedPhrasePriority(int delta) {
     }
     emit phrasesEdited();
     refreshPhrases();
-    phraseTable_->selectRow(row);
+    selectPhraseIndex(row);
 }
 
 void SettingsWindow::adjustSelectedPhraseUsage() {
-    const int row = selectedPhraseRow();
+    const int row = selectedPhraseIndex();
     if (userPhrases_ == nullptr || inputRoutes_ == nullptr || row < 0 ||
         row >= userPhrases_->phrases().size()) {
         return;
@@ -1692,7 +2201,7 @@ void SettingsWindow::adjustSelectedPhraseUsage() {
 
     emit usageStatsEdited();
     refreshPhrases();
-    phraseTable_->selectRow(row);
+    selectPhraseIndex(row);
 }
 
 void SettingsWindow::deleteSelectedContinuation() {
@@ -1825,6 +2334,597 @@ void SettingsWindow::moveSelectedInputRule(int offset) {
     ruleTable_->selectRow(targetRow);
 }
 
+void SettingsWindow::refreshCustomLanguages() {
+    if (customLanguages_ == nullptr ||
+        customLanguageGroupCombo_ == nullptr ||
+        customLanguageRuleTable_ == nullptr) {
+        return;
+    }
+
+    const QString previousGroupId =
+        customLanguageGroupCombo_->currentData().toString();
+    const QString preferredGroupId =
+        !previousGroupId.isEmpty()
+            ? previousGroupId
+            : (languageState_.isCustom()
+                   ? languageState_.customGroupId
+                   : QString());
+
+    suppressCustomLanguageSignals_ = true;
+    customLanguageGroupCombo_->clear();
+    for (const auto& group : customLanguages_->groups()) {
+        customLanguageGroupCombo_->addItem(group.name, group.id);
+    }
+    if (customLanguageGroupCombo_->count() > 0) {
+        int selectedIndex = customLanguageGroupCombo_->findData(
+            preferredGroupId);
+        if (selectedIndex < 0) {
+            selectedIndex = 0;
+        }
+        customLanguageGroupCombo_->setCurrentIndex(selectedIndex);
+    }
+    suppressCustomLanguageSignals_ = false;
+    refreshCustomLanguageRules();
+}
+
+void SettingsWindow::refreshCustomLanguageState() {
+    if (customLanguages_ == nullptr ||
+        customLanguageGroupCombo_ == nullptr ||
+        customLanguageCycleCheckBox_ == nullptr ||
+        customLanguageHintLabel_ == nullptr) {
+        return;
+    }
+
+    const int groupIndex = selectedCustomLanguageGroupIndex();
+    if (groupIndex < 0) {
+        const QSignalBlocker cycleBlocker(
+            customLanguageCycleCheckBox_);
+        customLanguageCycleCheckBox_->setChecked(false);
+        customLanguageCycleCheckBox_->setEnabled(false);
+        customLanguageHintLabel_->setText(
+            QStringLiteral(
+                "尚未创建自定义语言组。自定义组没有选字阶段，"
+                "普通输入直接放行，命中连续触发字符后才替换。"));
+        return;
+    }
+
+    const auto& group =
+        customLanguages_->groups().at(groupIndex);
+    customLanguageCycleCheckBox_->setEnabled(true);
+    {
+        const QSignalBlocker cycleBlocker(
+            customLanguageCycleCheckBox_);
+        customLanguageCycleCheckBox_->setChecked(
+            group.includeInCycle);
+    }
+
+    const bool isCurrentGroup =
+        languageState_.isCustom() &&
+        languageState_.customGroupId == group.id;
+    customLanguageHintLabel_->setText(
+        QStringLiteral(
+            "%1%2规则按从上到下的顺序检查，首次完整命中即替换；"
+            "同组内短规则会先于以它为前缀的长规则触发。")
+            .arg(isCurrentGroup ? QStringLiteral("这是当前语言组。")
+                                : QString(),
+                 group.includeInCycle
+                     ? QStringLiteral("本组参与 Shift 循环。")
+                     : QStringLiteral(
+                           "本组已从 Shift 循环中排除，但仍可直接启用。")));
+}
+
+void SettingsWindow::refreshCustomLanguageRules() {
+    if (customLanguages_ == nullptr ||
+        customLanguageGroupCombo_ == nullptr ||
+        customLanguageRuleTable_ == nullptr ||
+        customLanguageCycleCheckBox_ == nullptr ||
+        customLanguageHintLabel_ == nullptr) {
+        return;
+    }
+
+    const int groupIndex = selectedCustomLanguageGroupIndex();
+    const int previousRuleRow = customLanguageRuleTable_->currentRow();
+    const QSignalBlocker tableBlocker(customLanguageRuleTable_);
+    customLanguageRuleTable_->setRowCount(0);
+    if (groupIndex < 0) {
+        const QSignalBlocker cycleBlocker(
+            customLanguageCycleCheckBox_);
+        customLanguageCycleCheckBox_->setChecked(false);
+        customLanguageCycleCheckBox_->setEnabled(false);
+        customLanguageHintLabel_->setText(
+            QStringLiteral(
+                "尚未创建自定义语言组。自定义组没有选字阶段，"
+                "普通输入直接放行，命中连续触发字符后才替换。"));
+        return;
+    }
+
+    const auto& group =
+        customLanguages_->groups().at(groupIndex);
+    customLanguageCycleCheckBox_->setEnabled(true);
+    {
+        const QSignalBlocker cycleBlocker(
+            customLanguageCycleCheckBox_);
+        customLanguageCycleCheckBox_->setChecked(
+            group.includeInCycle);
+    }
+
+    const bool isCurrentGroup =
+        languageState_.isCustom() &&
+        languageState_.customGroupId == group.id;
+    customLanguageHintLabel_->setText(
+        QStringLiteral(
+            "%1%2规则按从上到下的顺序检查，首次完整命中即替换；"
+            "同组内短规则会先于以它为前缀的长规则触发。")
+            .arg(isCurrentGroup ? QStringLiteral("这是当前语言组。")
+                                : QString(),
+                 group.includeInCycle
+                     ? QStringLiteral("本组参与 Shift 循环。")
+                     : QStringLiteral(
+                           "本组已从 Shift 循环中排除，但仍可直接启用。")));
+
+    const auto& rules = group.rules;
+    customLanguageRuleTable_->setRowCount(rules.size());
+    for (int row = 0; row < rules.size(); ++row) {
+        const auto& rule = rules.at(row);
+        auto* statusItem = new QTableWidgetItem(
+            rule.enabled ? QStringLiteral("启用") : QStringLiteral("停用"));
+        auto* sequenceItem = new QTableWidgetItem(rule.sequence);
+        auto* outputItem = new QTableWidgetItem(rule.output);
+        statusItem->setTextAlignment(Qt::AlignCenter);
+        statusItem->setForeground(
+            rule.enabled ? QColor(26, 107, 88)
+                         : QColor(116, 111, 105));
+        statusItem->setFlags(
+            statusItem->flags() & ~Qt::ItemIsEditable);
+        sequenceItem->setFlags(
+            sequenceItem->flags() | Qt::ItemIsEditable);
+        outputItem->setFlags(
+            outputItem->flags() | Qt::ItemIsEditable);
+        sequenceItem->setToolTip(
+            QStringLiteral("双击或直接输入触发字符"));
+        outputItem->setToolTip(
+            QStringLiteral("双击或直接输入替换结果"));
+        customLanguageRuleTable_->setItem(row, 0, statusItem);
+        customLanguageRuleTable_->setItem(row, 1, sequenceItem);
+        customLanguageRuleTable_->setItem(row, 2, outputItem);
+    }
+    if (!rules.isEmpty()) {
+        const int lastRow = static_cast<int>(rules.size()) - 1;
+        const int row = previousRuleRow >= 0
+                            ? std::min(previousRuleRow, lastRow)
+                            : 0;
+        customLanguageRuleTable_->selectRow(row);
+    }
+}
+
+void SettingsWindow::addCustomLanguageGroup() {
+    if (customLanguages_ == nullptr) {
+        return;
+    }
+
+    bool accepted = false;
+    const auto name = QInputDialog::getText(
+                          this, QStringLiteral("新增自定义语言组"),
+                          QStringLiteral("语言组名称"), QLineEdit::Normal,
+                          QString(), &accepted)
+                          .trimmed();
+    if (!accepted) {
+        return;
+    }
+    QString validationError;
+    if (!CustomLanguageStore::isValidGroupName(
+            name, &validationError)) {
+        QMessageBox::warning(
+            this, QStringLiteral("名称无效"), validationError);
+        return;
+    }
+    const auto duplicate = std::find_if(
+        customLanguages_->groups().cbegin(),
+        customLanguages_->groups().cend(),
+        [&name](const auto& group) { return group.name == name; });
+    if (duplicate != customLanguages_->groups().cend()) {
+        QMessageBox::warning(
+            this, QStringLiteral("名称重复"),
+            QStringLiteral("已经存在同名语言组。"));
+        return;
+    }
+
+    CustomLanguageGroup group;
+    group.id = CustomLanguageStore::createGroupId();
+    group.name = name;
+    customLanguages_->groups().append(group);
+    emit customLanguagesChanged();
+    refreshCustomLanguages();
+    const int index = customLanguageGroupCombo_->findData(group.id);
+    if (index >= 0) {
+        customLanguageGroupCombo_->setCurrentIndex(index);
+    }
+    refreshSummary();
+}
+
+void SettingsWindow::renameCustomLanguageGroup() {
+    const int groupIndex = selectedCustomLanguageGroupIndex();
+    if (customLanguages_ == nullptr || groupIndex < 0) {
+        return;
+    }
+
+    auto& group = customLanguages_->groups()[groupIndex];
+    bool accepted = false;
+    const auto name = QInputDialog::getText(
+                          this, QStringLiteral("重命名语言组"),
+                          QStringLiteral("语言组名称"), QLineEdit::Normal,
+                          group.name, &accepted)
+                          .trimmed();
+    if (!accepted || name == group.name) {
+        return;
+    }
+    QString validationError;
+    if (!CustomLanguageStore::isValidGroupName(
+            name, &validationError)) {
+        QMessageBox::warning(
+            this, QStringLiteral("名称无效"), validationError);
+        return;
+    }
+    for (const auto& other : customLanguages_->groups()) {
+        if (other.id != group.id && other.name == name) {
+            QMessageBox::warning(
+                this, QStringLiteral("名称重复"),
+                QStringLiteral("已经存在同名语言组。"));
+            return;
+        }
+    }
+
+    const auto groupId = group.id;
+    group.name = name;
+    emit customLanguagesChanged();
+    refreshCustomLanguages();
+    const int index = customLanguageGroupCombo_->findData(groupId);
+    if (index >= 0) {
+        customLanguageGroupCombo_->setCurrentIndex(index);
+    }
+    refreshStateLabel();
+    refreshSummary();
+}
+
+void SettingsWindow::deleteCustomLanguageGroup() {
+    const int groupIndex = selectedCustomLanguageGroupIndex();
+    if (customLanguages_ == nullptr || groupIndex < 0) {
+        return;
+    }
+
+    const auto group = customLanguages_->groups().at(groupIndex);
+    const auto answer = QMessageBox::question(
+        this, QStringLiteral("删除自定义语言组"),
+        QStringLiteral("确定删除语言组“%1”及其 %2 条规则吗？")
+            .arg(group.name)
+            .arg(group.rules.size()));
+    if (answer != QMessageBox::Yes) {
+        return;
+    }
+
+    customLanguages_->groups().removeAt(groupIndex);
+    emit customLanguagesChanged();
+    refreshCustomLanguages();
+    refreshSummary();
+}
+
+void SettingsWindow::toggleCustomLanguageCycle() {
+    if (suppressCustomLanguageSignals_) {
+        return;
+    }
+    const int groupIndex = selectedCustomLanguageGroupIndex();
+    if (customLanguages_ == nullptr || groupIndex < 0) {
+        return;
+    }
+
+    customLanguages_->groups()[groupIndex].includeInCycle =
+        customLanguageCycleCheckBox_->isChecked();
+    emit customLanguagesChanged();
+    refreshCustomLanguageRules();
+}
+
+void SettingsWindow::activateSelectedCustomLanguage() {
+    const int groupIndex = selectedCustomLanguageGroupIndex();
+    if (customLanguages_ == nullptr || groupIndex < 0) {
+        return;
+    }
+    emit customLanguageActivated(
+        customLanguages_->groups().at(groupIndex).id);
+    refreshCustomLanguageRules();
+}
+
+void SettingsWindow::addCustomLanguageRule() {
+    const int groupIndex = selectedCustomLanguageGroupIndex();
+    if (customLanguages_ == nullptr || groupIndex < 0) {
+        return;
+    }
+
+    auto& rules = customLanguages_->groups()[groupIndex].rules;
+    const int selectedRow = selectedCustomLanguageRuleRow();
+    const int insertRow =
+        selectedRow >= 0 ? selectedRow + 1 : rules.size();
+    rules.insert(insertRow, CustomLanguageRule{});
+    refreshCustomLanguageRules();
+    auto* item = customLanguageRuleTable_->item(insertRow, 1);
+    if (item == nullptr) {
+        return;
+    }
+    customLanguageRuleTable_->setCurrentCell(insertRow, 1);
+    customLanguageRuleTable_->scrollToItem(item);
+    customLanguageRuleTable_->editItem(item);
+    customLanguageRuleTable_->setFocus(Qt::OtherFocusReason);
+}
+
+void SettingsWindow::customLanguageRuleItemChanged(
+    QTableWidgetItem* item) {
+    if (customLanguages_ == nullptr || item == nullptr ||
+        item->column() < 1 || item->column() > 2) {
+        return;
+    }
+
+    const int groupIndex = selectedCustomLanguageGroupIndex();
+    const int row = item->row();
+    if (groupIndex < 0) {
+        return;
+    }
+    auto& rules = customLanguages_->groups()[groupIndex].rules;
+    if (row < 0 || row >= rules.size()) {
+        return;
+    }
+
+    auto& rule = rules[row];
+    if (item->column() == 1) {
+        rule.sequence = item->text();
+    } else {
+        rule.output = item->text();
+    }
+
+    QString validationError;
+    const bool valid =
+        CustomLanguageStore::isValidRule(rule, &validationError);
+    {
+        const QSignalBlocker blocker(customLanguageRuleTable_);
+        for (int column = 1; column <= 2; ++column) {
+            if (auto* cell =
+                    customLanguageRuleTable_->item(row, column)) {
+                cell->setToolTip(
+                    valid ? QString()
+                          : QStringLiteral(
+                                "填写完整后才会保存：%1")
+                                .arg(validationError));
+            }
+        }
+    }
+    if (!valid) {
+        return;
+    }
+
+    emit customLanguagesChanged();
+    refreshSummary();
+}
+
+void SettingsWindow::editSelectedCustomLanguageRule() {
+    const int groupIndex = selectedCustomLanguageGroupIndex();
+    const int row = selectedCustomLanguageRuleRow();
+    if (customLanguages_ == nullptr || groupIndex < 0 || row < 0 ||
+        row >= customLanguages_->groups().at(groupIndex).rules.size()) {
+        return;
+    }
+
+    int column = customLanguageRuleTable_->currentColumn();
+    if (column != 1 && column != 2) {
+        column = 1;
+    }
+    auto* item = customLanguageRuleTable_->item(row, column);
+    if (item == nullptr) {
+        return;
+    }
+    customLanguageRuleTable_->setCurrentCell(row, column);
+    customLanguageRuleTable_->editItem(item);
+    customLanguageRuleTable_->setFocus(Qt::OtherFocusReason);
+}
+
+void SettingsWindow::deleteSelectedCustomLanguageRule() {
+    const int groupIndex = selectedCustomLanguageGroupIndex();
+    const int row = selectedCustomLanguageRuleRow();
+    if (customLanguages_ == nullptr || groupIndex < 0 || row < 0 ||
+        row >= customLanguages_->groups().at(groupIndex).rules.size()) {
+        return;
+    }
+
+    const auto& rule =
+        customLanguages_->groups().at(groupIndex).rules.at(row);
+    if (!rule.sequence.isEmpty() || !rule.output.isEmpty()) {
+        const auto answer = QMessageBox::question(
+            this, QStringLiteral("删除自定义语言规则"),
+            QStringLiteral("确定删除“%1 → %2”吗？")
+                .arg(rule.sequence, rule.output));
+        if (answer != QMessageBox::Yes) {
+            return;
+        }
+    }
+    customLanguages_->groups()[groupIndex].rules.removeAt(row);
+    emit customLanguagesChanged();
+    refreshCustomLanguageRules();
+    refreshSummary();
+}
+
+void SettingsWindow::toggleSelectedCustomLanguageRule() {
+    const int groupIndex = selectedCustomLanguageGroupIndex();
+    const int row = selectedCustomLanguageRuleRow();
+    if (customLanguages_ == nullptr || groupIndex < 0 || row < 0 ||
+        row >= customLanguages_->groups().at(groupIndex).rules.size()) {
+        return;
+    }
+    auto& rule = customLanguages_->groups()[groupIndex].rules[row];
+    rule.enabled = !rule.enabled;
+    emit customLanguagesChanged();
+    refreshCustomLanguageRules();
+    customLanguageRuleTable_->selectRow(row);
+    refreshSummary();
+}
+
+void SettingsWindow::moveSelectedCustomLanguageRule(int offset) {
+    const int groupIndex = selectedCustomLanguageGroupIndex();
+    const int row = selectedCustomLanguageRuleRow();
+    if (customLanguages_ == nullptr || groupIndex < 0 || row < 0) {
+        return;
+    }
+    auto& rules = customLanguages_->groups()[groupIndex].rules;
+    const int targetRow = row + offset;
+    if (targetRow < 0 || targetRow >= rules.size()) {
+        return;
+    }
+    rules.swapItemsAt(row, targetRow);
+    emit customLanguagesChanged();
+    refreshCustomLanguageRules();
+    customLanguageRuleTable_->selectRow(targetRow);
+}
+
+void SettingsWindow::refreshPunctuationRules() {
+    if (punctuationRuleTable_ == nullptr ||
+        punctuationRules_ == nullptr) {
+        return;
+    }
+
+    refreshingPunctuationRules_ = true;
+    punctuationRuleTable_->setUpdatesEnabled(false);
+    punctuationRuleTable_->clearContents();
+
+    const auto& rules = punctuationRules_->rules();
+    punctuationRuleTable_->setRowCount(rules.size());
+    for (int row = 0; row < rules.size(); ++row) {
+        const auto& rule = rules.at(row);
+
+        auto* enabledHost = new QWidget(punctuationRuleTable_);
+        enabledHost->setObjectName(
+            QStringLiteral("punctuationCellHost"));
+        auto* enabledLayout = new QHBoxLayout(enabledHost);
+        enabledLayout->setContentsMargins(0, 0, 0, 0);
+        enabledLayout->setAlignment(Qt::AlignCenter);
+        auto* enabledBox = new QCheckBox(enabledHost);
+        enabledBox->setObjectName(
+            QStringLiteral("punctuationToggle"));
+        enabledBox->setChecked(rule.enabled);
+        enabledBox->setToolTip(
+            QStringLiteral("取消后保留按键原本输出的字符。"));
+        enabledLayout->addWidget(enabledBox, 0, Qt::AlignCenter);
+        punctuationRuleTable_->setCellWidget(row, 0, enabledHost);
+
+        auto* keyItem = new QTableWidgetItem(rule.keyLabel);
+        keyItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+        punctuationRuleTable_->setItem(row, 1, keyItem);
+
+        auto* primaryHost = new QWidget(punctuationRuleTable_);
+        primaryHost->setObjectName(
+            QStringLiteral("punctuationCellHost"));
+        auto* primaryLayout = new QHBoxLayout(primaryHost);
+        primaryLayout->setContentsMargins(4, 3, 4, 3);
+        auto* primaryEdit = new QLineEdit(rule.primaryOutput, primaryHost);
+        primaryEdit->setObjectName(
+            QStringLiteral("punctuationOutputEdit"));
+        primaryEdit->setPlaceholderText(QStringLiteral("留空时不替换"));
+        primaryLayout->addWidget(primaryEdit);
+        punctuationRuleTable_->setCellWidget(row, 2, primaryHost);
+
+        auto* alternateHost = new QWidget(punctuationRuleTable_);
+        alternateHost->setObjectName(
+            QStringLiteral("punctuationCellHost"));
+        auto* alternateLayout = new QHBoxLayout(alternateHost);
+        alternateLayout->setContentsMargins(4, 3, 4, 3);
+        auto* alternateEdit =
+            new QLineEdit(rule.alternateOutput, alternateHost);
+        alternateEdit->setObjectName(
+            QStringLiteral("punctuationOutputEdit"));
+        alternateEdit->setPlaceholderText(
+            QStringLiteral("留空时左右引号相同"));
+        alternateEdit->setToolTip(
+            QStringLiteral("仅引号规则使用；按左右引号交替输出。"));
+        alternateLayout->addWidget(alternateEdit);
+        punctuationRuleTable_->setCellWidget(row, 3, alternateHost);
+
+        connect(enabledBox, &QCheckBox::toggled, this,
+                [this](bool) { applyPunctuationRuleTable(); });
+        connect(primaryEdit, &QLineEdit::textEdited, this,
+                [this](const QString&) { applyPunctuationRuleTable(); });
+        connect(alternateEdit, &QLineEdit::textEdited, this,
+                [this](const QString&) { applyPunctuationRuleTable(); });
+    }
+
+    punctuationRuleTable_->setUpdatesEnabled(true);
+    refreshingPunctuationRules_ = false;
+    if (!rules.isEmpty()) {
+        punctuationRuleTable_->selectRow(0);
+    }
+    refreshSummary();
+}
+
+void SettingsWindow::applyPunctuationRuleTable() {
+    if (refreshingPunctuationRules_ || punctuationRules_ == nullptr ||
+        punctuationRuleTable_ == nullptr) {
+        return;
+    }
+
+    auto& rules = punctuationRules_->rules();
+    const int rowCount = std::min(
+        punctuationRuleTable_->rowCount(),
+        static_cast<int>(rules.size()));
+    for (int row = 0; row < rowCount; ++row) {
+        const auto* enabledBox = qobject_cast<QCheckBox*>(
+            punctuationRuleTable_->cellWidget(row, 0) != nullptr
+                ? punctuationRuleTable_->cellWidget(row, 0)
+                      ->findChild<QCheckBox*>()
+                : nullptr);
+        const auto* primaryEdit = qobject_cast<QLineEdit*>(
+            punctuationRuleTable_->cellWidget(row, 2) != nullptr
+                ? punctuationRuleTable_->cellWidget(row, 2)
+                      ->findChild<QLineEdit*>()
+                : nullptr);
+        const auto* alternateEdit = qobject_cast<QLineEdit*>(
+            punctuationRuleTable_->cellWidget(row, 3) != nullptr
+                ? punctuationRuleTable_->cellWidget(row, 3)
+                      ->findChild<QLineEdit*>()
+                : nullptr);
+
+        auto& rule = rules[row];
+        rule.enabled = enabledBox != nullptr && enabledBox->isChecked();
+        rule.primaryOutput =
+            primaryEdit != nullptr ? primaryEdit->text() : QString();
+        rule.alternateOutput =
+            alternateEdit != nullptr ? alternateEdit->text() : QString();
+    }
+
+    schedulePunctuationRuleSave();
+    refreshSummary();
+}
+
+void SettingsWindow::schedulePunctuationRuleSave() {
+    if (punctuationSaveTimer_ == nullptr) {
+        emit punctuationRulesEdited();
+        return;
+    }
+    punctuationSaveTimer_->start();
+}
+
+void SettingsWindow::resetPunctuationRules() {
+    if (punctuationRules_ == nullptr) {
+        return;
+    }
+    const auto answer = QMessageBox::question(
+        this, QStringLiteral("恢复默认标点规则"),
+        QStringLiteral("确定恢复全部标点转换规则及中文输出吗？"));
+    if (answer != QMessageBox::Yes) {
+        return;
+    }
+
+    punctuationRules_->rules() = PunctuationRuleStore::defaultRules();
+    if (punctuationSaveTimer_ != nullptr) {
+        punctuationSaveTimer_->stop();
+    }
+    refreshPunctuationRules();
+    emit punctuationRulesEdited();
+}
+
 int SettingsWindow::selectedRow() const {
     if (table_ == nullptr || candidateIndicesByRow_.isEmpty()) {
         return -1;
@@ -1835,8 +2935,14 @@ int SettingsWindow::selectedRow() const {
                : -1;
 }
 
-int SettingsWindow::selectedPhraseRow() const {
-    return phraseTable_ != nullptr ? phraseTable_->currentRow() : -1;
+int SettingsWindow::selectedPhraseIndex() const {
+    if (phraseTable_ == nullptr || phraseIndicesByRow_.isEmpty()) {
+        return -1;
+    }
+    const int row = phraseTable_->currentRow();
+    return row >= 0 && row < phraseIndicesByRow_.size()
+               ? phraseIndicesByRow_.at(row)
+               : -1;
 }
 
 int SettingsWindow::selectedContinuationRow() const {
@@ -1847,6 +2953,21 @@ int SettingsWindow::selectedContinuationRow() const {
 
 int SettingsWindow::selectedRuleRow() const {
     return ruleTable_ != nullptr ? ruleTable_->currentRow() : -1;
+}
+
+int SettingsWindow::selectedCustomLanguageGroupIndex() const {
+    if (customLanguages_ == nullptr ||
+        customLanguageGroupCombo_ == nullptr) {
+        return -1;
+    }
+    return customLanguages_->indexOfGroup(
+        customLanguageGroupCombo_->currentData().toString());
+}
+
+int SettingsWindow::selectedCustomLanguageRuleRow() const {
+    return customLanguageRuleTable_ != nullptr
+               ? customLanguageRuleTable_->currentRow()
+               : -1;
 }
 
 }  // namespace private_ime

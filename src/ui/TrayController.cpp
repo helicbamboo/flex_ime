@@ -21,7 +21,7 @@ TrayController::TrayController(QObject* parent) : QObject(parent) {
     connect(quitAction, &QAction::triggered, this, &TrayController::quitRequested);
 
     trayIcon_ = new QSystemTrayIcon(applicationIcon(), this);
-    trayIcon_->setToolTip(QStringLiteral("私序输入 · 待机"));
+    trayIcon_->setToolTip(QStringLiteral("弹性输入法 · 待机"));
     trayIcon_->setContextMenu(menu);
     setActive(false);
 
@@ -43,8 +43,9 @@ void TrayController::setActive(bool active) {
     refreshStatus();
 }
 
-void TrayController::setInputMode(bool chineseMode) {
-    chineseMode_ = chineseMode;
+void TrayController::setLanguageState(
+    const InputLanguageState& languageState) {
+    languageState_ = languageState;
     refreshStatus();
 }
 
@@ -74,31 +75,39 @@ QIcon TrayController::applicationIcon() {
     font.setWeight(QFont::Bold);
     painter.setFont(font);
     painter.setPen(QColor(248, 249, 245));
-    painter.drawText(pixmap.rect(), Qt::AlignCenter, QStringLiteral("序"));
+    painter.drawText(pixmap.rect(), Qt::AlignCenter, QStringLiteral("F"));
     return QIcon(pixmap);
 }
 
 void TrayController::refreshStatus() {
-    const auto mode =
-        chineseMode_ ? QStringLiteral("中文") : QStringLiteral("英文");
+    const auto mode = languageState_.displayName();
+    const bool chinesePunctuation =
+        !languageState_.isCustom() &&
+        (punctuationMode_ == PunctuationMode::Chinese ||
+         (punctuationMode_ == PunctuationMode::FollowLanguage &&
+          languageState_.isChinese()));
     QString punctuation;
     switch (punctuationMode_) {
     case PunctuationMode::FollowLanguage:
         punctuation =
-            chineseMode_ ? QStringLiteral("标点跟随语言（中文）")
-                         : QStringLiteral("标点跟随语言（英文）");
+            chinesePunctuation
+                ? QStringLiteral("标点跟随语言（中文）")
+                : QStringLiteral("标点跟随语言（英文）");
         break;
     case PunctuationMode::Chinese:
-        punctuation = QStringLiteral("固定中文标点");
+        punctuation =
+            languageState_.isCustom()
+                ? QStringLiteral("固定中文标点（自定义组使用英文）")
+                : QStringLiteral("固定中文标点");
         break;
     case PunctuationMode::English:
         punctuation = QStringLiteral("固定英文标点");
         break;
     }
     trayIcon_->setToolTip(
-        active_ ? QStringLiteral("私序输入 · 接管中 · %1 · %2")
+        active_ ? QStringLiteral("弹性输入法 · 接管中 · %1 · %2")
                       .arg(mode, punctuation)
-                : QStringLiteral("私序输入 · 待机 · %1 · %2")
+                : QStringLiteral("弹性输入法 · 待机 · %1 · %2")
                       .arg(mode, punctuation));
     toggleAction_->setText(active_ ? QStringLiteral("停止接管输入")
                                     : QStringLiteral("开始接管输入"));

@@ -49,6 +49,8 @@ private:
     void applyNativeWindowStyles();
     void placeAt(const QPoint& anchor);
     void revealWithoutActivation();
+    void refreshDisplayMetrics();
+    void refreshScoreTooltipMetrics();
     void updateHoverTooltip();
     void showScoreTooltip(const QString& text, const QRect& candidateBox);
     QString tooltipForCandidate(int index) const;
@@ -70,6 +72,8 @@ private:
     int suffixPage_ = 0;
     int suffixPageCount_ = 1;
     int compositionWidth_ = 240;
+    QSize requestedWindowSize_;
+    QPoint lastAnchor_;
     QString displayedRawInput_;
     int displayedCompositionCursor_ = 0;
     QVector<int> syllableMarkerPositions_;
@@ -80,6 +84,8 @@ private:
     int hoveredCandidate_ = -1;
     QPoint lastHoverCursorPosition_;
     QLabel* scoreTooltip_ = nullptr;
+    QString lastScoreTooltipText_;
+    QRect lastScoreTooltipCandidateBox_;
     QTimer caretTimer_;
     QTimer hoverTimer_;
 };

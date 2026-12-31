@@ -16,13 +16,14 @@ class InputToolbarWindow : public QWidget {
 public:
     explicit InputToolbarWindow(QWidget* parent = nullptr);
 
-    void setState(bool active, bool chineseMode,
+    void setState(bool active, const InputLanguageState& languageState,
                   PunctuationMode punctuationMode);
     void showPersistent();
+    void ensureTopmost();
 
 signals:
     void activeToggleRequested();
-    void chineseModeToggleRequested();
+    void languageModeToggleRequested();
     void punctuationModeToggleRequested();
     void settingsRequested();
 
@@ -48,9 +49,10 @@ private:
     void applyNativeWindowStyles();
     void restorePosition();
     void savePosition() const;
+    void refreshDisplayMetrics();
 
     bool active_ = false;
-    bool chineseMode_ = true;
+    InputLanguageState languageState_;
     PunctuationMode punctuationMode_ = PunctuationMode::FollowLanguage;
     bool dragging_ = false;
     Control hoveredControl_ = Control::None;

@@ -1,5 +1,8 @@
 #include "ui/InputToolbarWindow.h"
 
+#include "ui/DisplayStability.h"
+
+#include <QFontMetrics>
 #include <QGuiApplication>
 #include <QMouseEvent>
 #include <QPainter>
@@ -45,12 +48,16 @@ InputToolbarWindow::InputToolbarWindow(QWidget* parent) : QWidget(parent) {
     winId();
     applyNativeWindowStyles();
     restorePosition();
+    new DisplayStability(
+        this, [this] { refreshDisplayMetrics(); }, true);
+    refreshDisplayMetrics();
 }
 
-void InputToolbarWindow::setState(bool active, bool chineseMode,
+void InputToolbarWindow::setState(
+    bool active, const InputLanguageState& languageState,
                                   PunctuationMode punctuationMode) {
     active_ = active;
-    chineseMode_ = chineseMode;
+    languageState_ = languageState;
     punctuationMode_ = punctuationMode;
 
     QString punctuationDescription;
@@ -62,26 +69,37 @@ void InputToolbarWindow::setState(bool active, bool chineseMode,
                 : QStringLiteral("跟随语言（英文标点）");
         break;
     case PunctuationMode::Chinese:
-        punctuationDescription = QStringLiteral("中文标点");
+        punctuationDescription =
+            languageState_.isCustom()
+                ? QStringLiteral("中文标点（自定义语言组使用英文标点）")
+                : QStringLiteral("中文标点");
         break;
     case PunctuationMode::English:
         punctuationDescription = QStringLiteral("英文标点");
         break;
     }
     setToolTip(
-        QStringLiteral("标点：%1\n拖动空白处移动悬浮栏；点击项目切换输入状态。")
-            .arg(punctuationDescription));
+        QStringLiteral("当前语言：%1\n标点：%2\n"
+                       "拖动空白处移动悬浮栏；点击项目切换输入状态。")
+            .arg(languageState_.displayName(), punctuationDescription));
     update();
 }
 
 void InputToolbarWindow::showPersistent() {
+    refreshDisplayMetrics();
     show();
     raise();
+    ensureWindowWithinAvailableScreen(this);
+    ensureTopmost();
+}
 
+void InputToolbarWindow::ensureTopmost() {
+    if (!isVisible()) {
+        return;
+    }
     const auto window = reinterpret_cast<HWND>(winId());
     SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
-                     SWP_SHOWWINDOW);
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 void InputToolbarWindow::paintEvent(QPaintEvent* event) {
@@ -123,8 +141,13 @@ void InputToolbarWindow::paintEvent(QPaintEvent* event) {
         active_ ? QColor(26, 107, 88) : QColor(116, 111, 105));
     drawControl(
         Control::Mode,
-        chineseMode_ ? QStringLiteral("中文") : QStringLiteral("英文"),
-        chineseMode_ ? QColor(26, 107, 88) : QColor(67, 94, 132));
+        QFontMetrics(toolbarFont()).elidedText(
+            languageState_.displayName(), Qt::ElideRight,
+            kControlWidth - 24),
+        languageState_.isChinese()
+            ? QColor(26, 107, 88)
+            : (languageState_.isCustom() ? QColor(132, 91, 49)
+                                         : QColor(67, 94, 132)));
     QString punctuationText;
     QColor punctuationAccent;
     switch (punctuationMode_) {
@@ -210,7 +233,7 @@ void InputToolbarWindow::mouseReleaseEvent(QMouseEvent* event) {
         emit activeToggleRequested();
         break;
     case Control::Mode:
-        emit chineseModeToggleRequested();
+        emit languageModeToggleRequested();
         break;
     case Control::Punctuation:
         emit punctuationModeToggleRequested();
@@ -272,9 +295,12 @@ InputToolbarWindow::Control InputToolbarWindow::controlAt(
 }
 
 bool InputToolbarWindow::effectiveChinesePunctuation() const {
+    if (languageState_.isCustom()) {
+        return false;
+    }
     switch (punctuationMode_) {
     case PunctuationMode::FollowLanguage:
-        return chineseMode_;
+        return languageState_.isChinese();
     case PunctuationMode::Chinese:
         return true;
     case PunctuationMode::English:
@@ -324,6 +350,13 @@ void InputToolbarWindow::restorePosition() {
 void InputToolbarWindow::savePosition() const {
     QSettings settings;
     settings.setValue(QStringLiteral("toolbar/position"), pos());
+}
+
+void InputToolbarWindow::refreshDisplayMetrics() {
+    setFixedSize(kWindowWidth, kWindowHeight);
+    enforceNativeWindowLogicalSize(
+        this, QSize(kWindowWidth, kWindowHeight));
+    ensureWindowWithinAvailableScreen(this);
 }
 
 }  // namespace private_ime

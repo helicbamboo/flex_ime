@@ -4,13 +4,41 @@
 #include <QApplication>
 #include <QFont>
 #include <QMessageBox>
+#include <QSettings>
+
+namespace {
+
+void migrateLegacySettings() {
+    QSettings current;
+    if (!current.allKeys().isEmpty()) {
+        return;
+    }
+
+    QSettings legacy(
+        QSettings::NativeFormat,
+        QSettings::UserScope,
+        QStringLiteral("LocalPrototype"),
+        QStringLiteral("PrivateImePrototype"));
+    const auto keys = legacy.allKeys();
+    if (legacy.status() != QSettings::NoError || keys.isEmpty()) {
+        return;
+    }
+
+    for (const auto& key : keys) {
+        current.setValue(key, legacy.value(key));
+    }
+    current.sync();
+}
+
+}  // namespace
 
 int main(int argc, char* argv[]) {
     QApplication application(argc, argv);
-    application.setApplicationName(QStringLiteral("PrivateImePrototype"));
-    application.setApplicationDisplayName(QStringLiteral("私序输入"));
-    application.setOrganizationName(QStringLiteral("LocalPrototype"));
-    application.setApplicationVersion(QStringLiteral("0.1.0"));
+    application.setOrganizationName(QStringLiteral("FlexIme"));
+    application.setApplicationName(QStringLiteral("FlexIme"));
+    application.setApplicationDisplayName(QStringLiteral("弹性输入法"));
+    application.setApplicationVersion(QStringLiteral(FLEX_IME_VERSION));
+    migrateLegacySettings();
     application.setQuitOnLastWindowClosed(false);
     application.setStyle(QStringLiteral("Fusion"));
 
